@@ -1,0 +1,18 @@
+{
+  "out_mode": "source",
+  "out_dir": "",
+  "pages": "",
+  "mode": "fast",
+  "formats": [
+    "md",
+    "html"
+  ],
+  "extract_images": true,
+  "inline_images": false,
+  "keep_headers": false,
+  "overwrite": "rename",
+  "engine_python": "",
+  "engine_dir": "",
+  "last_dir": "",
+  "window": "1040x740"
+}

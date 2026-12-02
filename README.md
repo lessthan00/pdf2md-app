@@ -9,9 +9,13 @@ marker-pdf（约 500 MB）。模型等第一次转换时才下载。
 
 **安装包只有 8.9 MB** —— 因为里面根本没有引擎和模型，只有界面。
 
+> ⚠️ **首次使用要联网，大约 600 MB**：uv 16 MB + Python 3.12 30 MB（本机已有就不下）
+> + marker-pdf 及其依赖约 500 MB。装完第一次转换再下识别模型（快速模式约 110 MB）。
+> 装的时候有进度条和日志；**中途关掉不要紧，下次进来点“继续准备”会接着装**。
+
 | 东西 | 在哪 | 多大 |
 | --- | --- | --- |
-| GUI 安装包 | `dist/PDF2MD-Setup-2.1.0.exe` | **8.9 MB** |
+| GUI 安装包 | `dist/PDF2MD-Setup-2.1.1.exe` | **8.9 MB** |
 | 安装后占盘 | `%LOCALAPPDATA%\Programs\PDF2MD` | 35 MB |
 | uv（自下载） | `%LOCALAPPDATA%\PDF2MD\bin\uv.exe` | 16 MB |
 | Python 3.12（本机没有才装） | uv 的 python 目录 | 30 MB |
@@ -49,7 +53,7 @@ pdf2md-app/
 ├─ packaging/             launcher.py、图标、版本信息、快速上手
 ├─ installer/pdf2md.nsi   NSIS 安装包脚本
 ├─ scripts/               build.py（打包）、make_icon.py（生成图标）
-├─ tests/                 pytest：75 个用例
+├─ tests/                 pytest：102 个用例
 └─ docs/                  ARCHITECTURE.md、VERIFY.md
 ```
 
@@ -61,11 +65,21 @@ pdf2md-app/
 第一次点“开始转换”时如果还没有引擎，程序会问要不要现在准备（一次约 600 MB），
 点“是”后弹窗里能看到 uv / Python / marker-pdf 每一步的进度。
 
+“引擎设置”里还能：
+
+* **换引擎目录**（磁盘不在 C 盘、或者系统盘快满时用）。目录不可写会给明确提示。
+* **继续准备**：检测到上次装到一半，按钮会变成“继续准备引擎”，已下好的部分不重来。
+* **清空重建**：复用旧引擎前会真的 `import marker` 冒烟；发现 1.x 旧版或导入失败，会提示重建。
+* **打开日志**：安装/转换的每一步（含耗时、用了哪个下载源）都写在
+  `%LOCALAPPDATA%\PDF2MD\logs\` 里，反馈问题时直接发这个文件。
+
 **命令行**（同一个 exe，无需界面）：
 
 ```bat
-PDF2MD.exe --install-engine          :: 准备引擎（自动装 uv / Python / marker-pdf）
+PDF2MD.exe --install-engine          :: 准备引擎（断点续装；失败会清理半成品）
+PDF2MD.exe --install-engine --rebuild :: 清空引擎目录后重装
 PDF2MD.exe --engine-check            :: 看看引擎在哪
+PDF2MD.exe --bootstrap-debug         :: 自举诊断（uv/Python 查找、目录可写性）
 PDF2MD.exe --convert "D:\a.pdf" "D:\b.pdf" --out D:\out --mode fast --pages 1-5
 ```
 
@@ -95,6 +109,12 @@ python -m pytest -q                         # 73 passed
 （临时目录不可写、杀软盯着）会直接失败（`Could not create temporary directory!`）。
 onedir 装进安装目录后启动更快，NSIS 用 LZMA 压一下体积和单文件差不多。
 仍然需要单文件时：`python scripts/build.py --exe --onefile`。
+
+## 卸载
+
+卸载程序会问要不要删 `%LOCALAPPDATA%\PDF2MD`（设置、日志、约 600 MB 的引擎）。
+标记为“静默卸载”时一律保留数据。模型缓存在 `~\.cache`，卸载不动它——
+你重装后能直接接着用，不用重新下 110 MB。
 
 ## 已知限制
 

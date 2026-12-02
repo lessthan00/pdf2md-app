@@ -27,6 +27,7 @@ DEFAULTS: dict = {
     "keep_headers": False,
     "overwrite": "rename",
     "engine_python": "",
+    "engine_dir": "",
     "last_dir": "",
     "window": "1040x740",
 }
@@ -43,41 +44,59 @@ def is_portable() -> bool:
     return (app_root() / PORTABLE_MARKER).exists()
 
 
-def _usable(path: Path) -> bool:
-    """目录能建、能写吗？受限环境（只读用户目录、AppContainer）里要能退到别处。"""
+def probe_writable(path: Path) -> bool:
+    """目录能不能用：建目录、建文件、删文件、删目录都要过。
+
+    Windows 上有些 ACL 允许建文件但不允许建子目录，只测文件会误判。
+    """
+    probe_dir = path / ".pdf2md-probe"
+    probe_file = probe_dir / "t.bin"
     try:
         path.mkdir(parents=True, exist_ok=True)
-        probe = path / ".write-probe"
-        probe.write_bytes(b"")
-        probe.unlink()
+        probe_dir.mkdir(exist_ok=True)
+        probe_file.write_bytes(b"x")
+        probe_file.unlink()
+        probe_dir.rmdir()
         return True
     except OSError:
         return False
 
 
 def data_dir() -> Path:
+    """设置和日志放哪。
+
+    只在"用户目录"里选，**不退化到 %TEMP%**：引擎和模型加起来 600 MB 起步，
+    临时目录会被清理，装进去等于白装。都不可写就返回首选路径，让写操作
+    显式失败（save_settings 会返回 False）。
+    """
     if is_portable():
         portable = app_root() / "data"
-        if _usable(portable):
+        if probe_writable(portable):
             return portable
     local = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA")
-    candidates = [
-        Path(local) / APP_DIR_NAME if local else None,
-        Path.home() / f".{APP_DIR_NAME.lower()}",
-        Path(tempfile.gettempdir()) / APP_DIR_NAME,
-    ]
-    for candidate in candidates:
-        if candidate and _usable(candidate):
+    preferred = Path(local) / APP_DIR_NAME if local else Path.home() / f".{APP_DIR_NAME.lower()}"
+    for candidate in (preferred, Path.home() / f".{APP_DIR_NAME.lower()}"):
+        if probe_writable(candidate):
             return candidate
-    # 实在没地方写：返回最后一个候选，后面的操作会自己报错
-    fallback = Path(tempfile.gettempdir()) / APP_DIR_NAME
-    fallback.mkdir(parents=True, exist_ok=True)
-    return fallback
+    return preferred
+
+
+def engine_dir(settings: dict | None = None) -> Path:
+    """引擎装在哪：设置里可改，默认跟着数据目录。"""
+    configured = (settings or {}).get("engine_dir") or ""
+    if configured:
+        return Path(configured).expanduser()
+    if is_portable():
+        return app_root() / "data" / "engine"
+    return data_dir() / "engine"
 
 
 def log_dir() -> Path:
     path = data_dir() / "logs"
-    path.mkdir(parents=True, exist_ok=True)
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return data_dir()
     return path
 
 

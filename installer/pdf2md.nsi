@@ -7,7 +7,7 @@ SetCompressor /SOLID lzma
 SetCompressorDictSize 32
 
 !define APP_NAME "PDF2MD"
-!define APP_VERSION "2.1.0"
+!define APP_VERSION "2.1.1"
 !define APP_EXE "PDF2MD.exe"
 !define APP_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\PDF2MD"
 
@@ -81,9 +81,9 @@ Section "Uninstall"
 
   DeleteRegKey HKCU "${APP_KEY}"
 
-  ; 用户数据（设置/日志/自动安装的引擎）默认保留，避免误删；静默卸载一律保留
+  ; 用户数据默认保留，避免误删；静默卸载一律保留
   IfSilent keep_data
-  MessageBox MB_YESNO|MB_ICONQUESTION "是否同时删除设置和日志（%LOCALAPPDATA%\PDF2MD）？$\r$\n已下载的 marker 模型在其他目录，不会被删除。" IDNO keep_data
+  MessageBox MB_YESNO|MB_ICONQUESTION "是否同时删除程序数据（%LOCALAPPDATA%\PDF2MD）？$\r$\n里面是设置、日志和已下载的转换引擎（约 600 MB，默认装在 engine 子目录；如果你改过引擎目录，需要手动删那个目录）。$\r$\n已下载的 marker 模型缓存在别的目录，不会被删除。" IDNO keep_data
   RMDir /r "$LOCALAPPDATA\PDF2MD"
   keep_data:
 SectionEnd

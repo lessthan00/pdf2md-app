@@ -67,6 +67,28 @@ GUI / CLI --install-engine
 进度怎么回传：每一步产生的 uv 输出按行喂给日志；直接下载（uv 本体）用
 `on_progress(stage, pct, total)` 报百分比，界面上就是进度条。
 
+### 失败、续装、清理
+
+| 机制 | 做法 |
+| --- | --- |
+| 断点 | 引擎目录里的 `.bootstrap-state.json` 记 `stage`（uv/python/venv/pip/done）和时间戳；重进时界面读它，按钮变“继续准备”。venv 已可用就不重建，`uv pip install` 本身是增量的，所以续装等于“接着跑”，已下载的包不会重下。 |
+| 换源判定 | 只看**网络类**错误（DNS/超时/连接/SSL/代理/5xx）才换下一个 PyPI 镜像。磁盘满、权限错、包冲突这类直接带原始 stderr 中止——换源只会浪费十分钟再报一个误导性的错。 |
+| 磁盘 | 开始前查剩余空间（`shutil.disk_usage`），不到 1.2 GB 直接提示，不会装到一半 ENOSPC；pip 阶段真遇到 ENOSPC 也会识别并清理。 |
+| 清理 | 任何一步失败都 `rmtree` 引擎目录并写 `stage=error`，下次不会在“看起来有 marker 但缺文件”的脏环境里重试。 |
+| 版本 | pip 之后校验 `importlib.metadata.version('marker-pdf') ≥ 2.0`；镜像同步慢装到 1.x 会继续换源。 |
+| 复用旧引擎 | 发现已有环境时默认用 `probe_marker`（查元数据）；界面再补一次 `smoke_engine`（真 `import marker`），失败或 1.x 就提示重建。 |
+
+### 下载的东西先当可疑文件
+
+uv.exe 下载完要过三关：大小 ≥ 1 MB、文件头是 `MZ`（PE）、能跑 `uv --version`。
+任何一关不过就删掉换下一个来源，**最多试 3 个来源**（按 `MAX_UV_SOURCES`）。
+
+### 日志
+
+`runlog.py` 在程序启动时把日志写到 `%LOCALAPPDATA%\PDF2MD\logs\pdf2md-<时间>.log`，
+每行带时间戳和相对耗时；bootstrap、引擎对话、转换 worker 的输出都走同一份。
+界面“日志”按钮直接打开目录。
+
 ## 引擎发现（只是提速，不是前提）
 
 有现成环境就不用再装，`pdf2md.engine.discover_engine(preferred)` 按顺序找：

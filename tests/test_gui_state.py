@@ -28,6 +28,8 @@ def isolated_settings(tmp_path, monkeypatch):
     monkeypatch.setattr(settings_module, "settings_path", lambda: data / "settings.json")
     monkeypatch.setattr(gui_module, "data_dir", lambda: data)
     monkeypatch.setattr(gui_module, "save_settings", lambda s: True)
+    monkeypatch.setattr(gui_module.runlog, "configure", lambda *a, **k: None)
+    monkeypatch.setattr(gui_module, "log_file", lambda suffix="": data / "run.log")
     return data
 
 

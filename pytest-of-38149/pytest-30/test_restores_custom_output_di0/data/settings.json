@@ -1,0 +1,18 @@
+{
+  "out_mode": "custom",
+  "out_dir": "C:\\出\\md",
+  "pages": "1-5",
+  "mode": "no_ocr",
+  "formats": [
+    "md",
+    "html"
+  ],
+  "extract_images": true,
+  "inline_images": true,
+  "keep_headers": true,
+  "overwrite": "rename",
+  "engine_python": "",
+  "engine_dir": "",
+  "last_dir": "",
+  "window": "1040x740"
+}

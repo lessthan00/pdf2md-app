@@ -16,10 +16,13 @@ from pathlib import Path
 from . import APP_NAME, __version__
 
 
-def _install_engine(target: str | None) -> int:
+def _install_engine(target: str | None, fresh: bool = False) -> int:
     """准备引擎：uv → Python（缺了就装）→ 独立环境 → marker-pdf。"""
+    from . import runlog
     from .bootstrap import install_engine
-    from .settings import data_dir
+    from .settings import data_dir, log_file
+
+    runlog.configure(log_file("engine"))
 
     dest = Path(target).expanduser() if target else data_dir() / "engine"
     print(f"目标目录：{dest}")
@@ -31,10 +34,14 @@ def _install_engine(target: str | None) -> int:
         if total:
             print(f"\r  {stage} {pct}%   ", end="", flush=True)
 
-    ok = install_engine(dest, on_log=on_log, on_progress=on_progress)
+    ok = install_engine(dest, on_log=on_log, on_progress=on_progress, fresh=fresh)
     print()
+    log_path = runlog.current_path()
+    if log_path:
+        print(f"日志：{log_path}")
     if ok:
         print(f"引擎已就绪：{dest / 'Scripts' / 'python.exe'}")
+        print("识别模型会在第一次转换时下载（快速模式约 110 MB）。")
         return 0
     print("引擎准备失败，看上面的日志", file=sys.stderr)
     return 1
@@ -134,6 +141,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--install-engine", action="store_true",
                         help="准备转换引擎：自动装 uv / Python / marker-pdf（联网）")
     parser.add_argument("--engine-dir", metavar="DIR", help="--install-engine 的安装目录")
+    parser.add_argument("--rebuild", action="store_true",
+                        help="配合 --install-engine：清空引擎目录后重装")
     parser.add_argument("--bootstrap-debug", action="store_true",
                         help="打印自举环境诊断信息（uv / Python 查找情况）")
     parser.add_argument("--engine", metavar="PYTHON", help="指定引擎的 python.exe")
@@ -152,7 +161,7 @@ def main(argv: list[str] | None = None) -> int:
             print(line)
         return 0
     if args.install_engine:
-        return _install_engine(args.engine_dir)
+        return _install_engine(args.engine_dir, fresh=args.rebuild)
     if args.engine_check:
         return _engine_check(args.engine)
     if args.convert:

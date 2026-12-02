@@ -9,7 +9,7 @@ PyInstaller 6.22.3，NSIS 3（`C:\Program Files (x86)\NSIS`），
 ```
 $ .venv-build\Scripts\python.exe -m pytest -q
 .......................................................                  [100%]
-75 passed
+102 passed
 ```
 
 覆盖：引擎自举（uv 选择/下载解压/平台 wheel 选择、Python 优先用系统/缺了就装、
@@ -63,7 +63,7 @@ real 0m9.6s
 ## 4. 安装包
 
 ```
-安装包：dist\PDF2MD-Setup-2.1.0.exe   (8.9 MB)
+安装包：dist\PDF2MD-Setup-2.1.1.exe   (8.9 MB)
 exe 目录：dist\PDF2MD                  (31.4 MB)
 便携包：dist\PDF2MD-2.0.0-portable.zip (12.1 MB)
 ```
@@ -176,3 +176,67 @@ $ PDF2MD.exe --engine .tmp\frozen-engine\Scripts\python.exe --convert "…《论
    给出"目录不可写"的明确提示，而不是抛异常。
 2. 工作区之外的写入在命令结束后会消失，所以安装包验证只覆盖到"文件落地 + exe 能跑"，
    桌面快捷方式/开始菜单/卸载请在你的桌面上点一遍。
+
+## 8. 异常路径补强（按评审意见）
+
+新增 28 个用例覆盖这些路径（`tests/test_bootstrap.py`、`test_settings.py`、
+`test_engine.py`、`test_runlog.py`）：
+
+| 场景 | 断言 |
+| --- | --- |
+| 网络类错误 | 识别为 network，换下一个镜像 |
+| 非网络错误（包不存在/版本解析失败） | **不换源**，带原始 stderr 中止 |
+| 磁盘满 | 识别为 disk，中止并清理 |
+| 磁盘余量不足（预检） | 在装 uv 之前就拒绝，日志提示需要多少空间 |
+| 中断后重进 | `.bootstrap-state.json` 的 stage 被读取；venv 已可用时**不重建**，直接续 pip |
+| 失败清理 | 半成品目录被删，`read_state` 只剩 stage=error 或文件不存在 |
+| `--rebuild` | 旧目录被清空、venv 重建 |
+| uv 文件校验 | 小于 1 MB / 非 `MZ` 头 / 跑不起来 → 拒绝并换源；来源数封顶 3 |
+| uv 目录不可写 | 直接返回失败并提示，不去下载 |
+| 旧版 marker（镜像滞后） | 装到 1.9 判太旧，继续换源 |
+| 系统 Python 建不了 venv | 自动改用 uv 自带 Python 重试一次 |
+| 引擎目录可配置 | `discover_engine(..., engine_path)` 能找到并标注来源 |
+| 旧引擎复用 | `smoke_engine` 真 import；1.x 报“偏旧”，导入失败报“不可用” |
+| 目录回退 | 不再退到 `%TEMP%`；写探测包含建子目录 + 写文件 + 删除 |
+| 日志 | 有文件、有时间戳、回调同时拿到；目录不可写时不崩 |
+
+**仍未在真机验证**（受这个会话环境限制）：真实断网/代理拦截、真实磁盘满、
+杀软拦截下载的 uv.exe、公司域账户的受控文件夹访问。这些路径的**代码分支**都有
+单测，但端到端需要你在目标机器上试。
+
+### 首次使用提示
+
+安装包首页和 README 顶部都写明了“首次使用需联网下载约 600 MB”，避免“8.9 MB
+装完以为能用”的心理落差；装完界面会说明“识别模型将在第一次转换时下载”。
+
+### 真实的中断与修复（不是 mock）
+
+在引擎装到 pip 阶段时强杀进程：
+
+```
+$ python -m pdf2md --install-engine --engine-dir .tmp\eng-int2   # 4 秒后 taskkill
+$ cat .tmp/.eng-int2.bootstrap-state.json
+{ "stage": "pip", "uv": "...uv.EXE", "python": "...python.exe", "index": "https://pypi.org/simple" }
+
+$ python -m pdf2md --install-engine --engine-dir .tmp\eng-int2   # 重进
+  这个目录里已经有 marker-pdf 2.2.1，导入正常        ← 已下好的不重下，也不重建 venv
+引擎已就绪
+```
+
+故意把装好的环境弄坏（卸掉 numpy）再重进：
+
+```
+$ uv pip uninstall --python .tmp\eng-repair\Scripts\python.exe numpy
+$ .tmp\eng-repair\Scripts\python.exe -c "import marker.converters.pdf"
+ModuleNotFoundError: No module named 'numpy'
+
+$ python -m pdf2md --install-engine --engine-dir .tmp\eng-repair
+  这个目录里有 marker-pdf 2.2.1，但导入失败（上次可能装到一半），继续修
+  ② 安装 marker-pdf …
+  ③ 完成：marker-pdf 2.2.1
+$ .tmp\eng-repair\Scripts\python.exe -c "import marker.converters.pdf, numpy; print('repaired ok')"
+repaired ok
+```
+
+这两条说明“元数据在 ≠ 能用”的坑已经堵上了：复用环境前会真 `import marker`，
+坏了会自动补装，而不是把坏环境当成好的。

@@ -12,9 +12,11 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
 from . import APP_NAME, APP_TITLE, __version__
-from .engine import ConversionJob, Engine, discover_engine, install_engine, probe_engine, uv_path
+from .engine import (ConversionJob, Engine, discover_engine, install_engine, probe_engine,
+                     smoke_engine, uv_path)
 from .md2html import render_html
-from .settings import load_settings, save_settings, data_dir, log_dir
+from . import runlog
+from .settings import data_dir, engine_dir, load_settings, log_dir, log_file, save_settings
 from .text import human_duration, human_size, pages_to_marker, parse_page_spec
 
 BG = "#f4f6f9"
@@ -138,6 +140,7 @@ class PDF2MDApp:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
         self.settings = load_settings()
+        self.log_path = runlog.configure(log_file())
         self.files: list[Path] = []
         self.outputs: dict[int, list[Path]] = {}
         self.engine: Engine | None = None
@@ -355,6 +358,8 @@ class PDF2MDApp:
         self.status_label.grid(row=0, column=0, sticky="w", padx=(2, 12))
         self.progress = ttk.Progressbar(bottom, mode="determinate", maximum=100)
         self.progress.grid(row=0, column=1, sticky="ew", padx=(0, 12))
+        self.log_btn = ttk.Button(bottom, text="日志", command=self.open_log_dir)
+        self.log_btn.grid(row=0, column=2, padx=(0, 8))
         self.open_out_btn = ttk.Button(bottom, text="打开输出目录", command=self.open_output_dir)
         self.open_out_btn.grid(row=0, column=2, padx=(0, 8))
         self.cancel_btn = ttk.Button(bottom, text="取消", command=self.cancel, state="disabled")
@@ -399,7 +404,10 @@ class PDF2MDApp:
 
     def _check_engine(self) -> None:
         try:
-            engine = discover_engine(self.settings.get("engine_python", ""))
+            engine = discover_engine(
+                self.settings.get("engine_python", ""),
+                self.settings.get("engine_dir") or None,
+            )
         except Exception:  # noqa: BLE001
             engine = None
         self.queue.put(("engine", engine))
@@ -412,10 +420,15 @@ class PDF2MDApp:
             self.engine_label.configure(text=f"引擎：{engine.label}", fg=MUTED)
             self.settings["engine_python"] = str(engine.python)
             save_settings(self.settings)
+            threading.Thread(target=self._smoke_engine, args=(engine,), daemon=True).start()
         else:
             self.engine_dot.configure(fg=BAD)
             self.engine_label.configure(text="还没准备转换引擎 · 点“引擎设置”", fg=BAD)
         self._refresh_start()
+
+    def _smoke_engine(self, engine: Engine) -> None:
+        ok, note = smoke_engine(engine)
+        self.queue.put(("engine_smoke", ok, note))
 
     def _open_engine_dialog(self) -> None:
         EngineDialog(self.root, self)
@@ -730,6 +743,22 @@ class PDF2MDApp:
                 self.progress.stop()
                 self.progress.configure(mode="determinate", maximum=total, value=n)
                 self.status_label.configure(text=f"{desc} {n}/{total}")
+        elif kind == "engine_smoke":
+            _, ok, note = item
+            self._log_append(f"引擎自检：{note}")
+            if ok and "偏旧" in note:
+                self.engine_label.configure(text=f"引擎：{self.engine.label if self.engine else ''}（偏旧）",
+                                            fg=WARN)
+            elif not ok:
+                self.engine_label.configure(text="引擎不可用，建议重建", fg=BAD)
+        elif kind == "engine_smoke":
+            _, ok, note = item
+            self._log_append(f"引擎自检：{note}")
+            if ok and "偏旧" in note:
+                label = self.engine.label if self.engine else "引擎"
+                self.engine_label.configure(text=f"引擎：{label}（偏旧）", fg=WARN)
+            elif not ok:
+                self.engine_label.configure(text="引擎不可用，建议重建", fg=BAD)
         elif kind == "status":
             self.status_label.configure(text=item[1])
         elif kind == "log":
@@ -760,6 +789,7 @@ class PDF2MDApp:
         self.log_text.configure(state="disabled")
 
     def _log_append(self, line: str) -> None:
+        runlog.write(line)
         self.log_text.configure(state="normal")
         self.log_text.insert("end", line + "\n")
         if int(self.log_text.index("end-1c").split(".")[0]) > 500:
@@ -798,6 +828,14 @@ class PDF2MDApp:
             self.files[index].parent if 0 <= index < len(self.files) else None)
         if target:
             os.startfile(str(target))  # type: ignore[attr-defined]
+
+    def open_log_dir(self) -> None:
+        folder = log_dir()
+        try:
+            if self.log_path:
+                os.startfile(str(folder))  # type: ignore[attr-defined]
+        except OSError:
+            messagebox.showinfo(APP_NAME, f"日志目录：{folder}")
 
     def open_output_dir(self) -> None:
         root_dir = self._out_root()
@@ -838,14 +876,14 @@ class PDF2MDApp:
 
 
 class EngineDialog:
-    """引擎设置：自动准备（uv → Python → marker-pdf）或手工指定解释器。"""
+    """引擎设置：自动准备（uv → Python → marker-pdf）、续装、重建、指定解释器。"""
 
     def __init__(self, parent: tk.Tk, app: PDF2MDApp) -> None:
         self.app = app
         self.top = tk.Toplevel(parent)
         self.top.title("引擎设置")
         self.top.configure(bg=CARD)
-        self.top.geometry("680x540")
+        self.top.geometry("720x600")
         self.top.transient(parent)
         self.top.grab_set()
         self.top.resizable(False, False)
@@ -859,23 +897,38 @@ class EngineDialog:
         tk.Label(
             wrap,
             text=("点下面的按钮，程序会自己下载 uv（约 16 MB）、按需装 Python 3.12（约 30 MB），"
-                  "再在数据目录里建独立环境装 marker-pdf（约 500 MB）。\n"
-                  "不需要本机预装 Python、pip 或 marker，也不改系统设置；识别模型在第一次转换时才下载。"),
+                  "再在下面的目录里建独立环境装 marker-pdf（约 500 MB）。\n"
+                  "中断了不要紧：下次进来可以接着装，已经下好的部分不会重来。"
+                  "识别模型在第一次转换时才下载（快速模式约 110 MB）。"),
             bg=CARD, fg=MUTED, font=("Microsoft YaHei UI", 8), anchor="w",
-            wraplength=620, justify="left",
+            wraplength=660, justify="left",
         ).pack(fill="x", pady=(4, 12))
 
+        # Python 解释器
+        tk.Label(wrap, text="引擎解释器（一般不用手填）", bg=CARD, fg=MUTED,
+                 font=("Microsoft YaHei UI", 8, "bold"), anchor="w").pack(fill="x")
         row = tk.Frame(wrap, bg=CARD)
-        row.pack(fill="x")
+        row.pack(fill="x", pady=(2, 8))
         self.entry = ttk.Entry(row)
         self.entry.pack(side="left", fill="x", expand=True)
         self.entry.insert(0, app.settings.get("engine_python", ""))
         ttk.Button(row, text="浏览…", width=7, command=self._browse).pack(side="left", padx=(8, 0))
         ttk.Button(row, text="检测", command=self._probe).pack(side="left", padx=(6, 0))
 
+        # 引擎目录
+        tk.Label(wrap, text="引擎目录（放 venv，约 0.5 GB）", bg=CARD, fg=MUTED,
+                 font=("Microsoft YaHei UI", 8, "bold"), anchor="w").pack(fill="x")
+        dir_row = tk.Frame(wrap, bg=CARD)
+        dir_row.pack(fill="x", pady=(2, 8))
+        self.dir_entry = ttk.Entry(dir_row)
+        self.dir_entry.pack(side="left", fill="x", expand=True)
+        self.dir_entry.insert(0, str(engine_dir(app.settings)))
+        ttk.Button(dir_row, text="浏览…", width=7, command=self._browse_dir).pack(side="left", padx=(8, 0))
+        ttk.Button(dir_row, text="打开", width=6, command=self._open_dir).pack(side="left", padx=(6, 0))
+
         self.status = tk.Label(wrap, text="", bg=CARD, fg=MUTED, anchor="w",
-                               font=("Microsoft YaHei UI", 9))
-        self.status.pack(fill="x", pady=(10, 6))
+                               font=("Microsoft YaHei UI", 9), wraplength=660, justify="left")
+        self.status.pack(fill="x", pady=(6, 4))
 
         self.progress = ttk.Progressbar(wrap, mode="determinate", maximum=100)
         self.progress.pack(fill="x", pady=(0, 10))
@@ -890,9 +943,43 @@ class EngineDialog:
         self.install_btn = ttk.Button(btns, text="一键准备引擎（联网约 600 MB）",
                                       command=self._auto_install)
         self.install_btn.pack(side="left")
+        self.rebuild_btn = ttk.Button(btns, text="清空重建", command=self._rebuild)
+        self.rebuild_btn.pack(side="left", padx=(8, 0))
+        self.log_btn = ttk.Button(btns, text="打开日志", command=self._open_logs)
+        self.log_btn.pack(side="left", padx=(8, 0))
         self.close_btn = ttk.Button(btns, text="关闭", command=self._close)
         self.close_btn.pack(side="right")
         self.top.protocol("WM_DELETE_WINDOW", self._close)
+
+        self._refresh_resume()
+
+    # ------------------------------------------------------------ 状态
+    def _target(self) -> Path:
+        raw = self.dir_entry.get().strip()
+        return Path(raw).expanduser() if raw else data_dir() / "engine"
+
+    def _refresh_resume(self) -> None:
+        target = self._target()
+        python = target / "Scripts" / "python.exe"
+        version = probe_engine(python)
+        if version:
+            self.status.configure(text=f"这个目录里已经有可用的引擎（{target}）", fg=GOOD)
+            self.install_btn.configure(text="重新检查 / 准备")
+            return
+        try:
+            from .bootstrap import read_state
+
+            state = read_state(target) or {}
+        except Exception:  # noqa: BLE001
+            state = {}
+        stage = state.get("stage")
+        if stage and stage not in ("done", "error"):
+            self.status.configure(
+                text=f"上次准备中断在“{stage}”阶段，点按钮可以接着装（不会从头下载）",
+                fg=WARN)
+            self.install_btn.configure(text="继续准备引擎")
+        else:
+            self.status.configure(text="还没有准备引擎", fg=MUTED)
 
     # ------------------------------------------------------------ 日志
     def _log(self, text: str) -> None:
@@ -907,7 +994,7 @@ class EngineDialog:
             self.log.insert("end", text.rstrip() + "\n")
             self.log.see("end")
             self.log.configure(state="disabled")
-        except tk.TclError:  # 窗口已经关了
+        except tk.TclError:
             pass
 
     def _on_progress(self, stage: str, pct: int, total: int) -> None:
@@ -937,6 +1024,28 @@ class EngineDialog:
             self.entry.delete(0, "end")
             self.entry.insert(0, path)
 
+    def _browse_dir(self) -> None:
+        folder = filedialog.askdirectory(title="选择引擎目录",
+                                         initialdir=str(self._target().parent))
+        if folder:
+            self.dir_entry.delete(0, "end")
+            self.dir_entry.insert(0, folder)
+            self._refresh_resume()
+
+    def _open_dir(self) -> None:
+        target = self._target()
+        try:
+            target.mkdir(parents=True, exist_ok=True)
+            os.startfile(str(target))  # type: ignore[attr-defined]
+        except OSError as exc:
+            messagebox.showinfo(APP_NAME, f"打不开目录：{exc}")
+
+    def _open_logs(self) -> None:
+        try:
+            os.startfile(str(log_dir()))  # type: ignore[attr-defined]
+        except OSError:
+            messagebox.showinfo(APP_NAME, f"日志目录：{log_dir()}")
+
     def _probe(self) -> None:
         python = self.entry.get().strip()
         if not python:
@@ -954,32 +1063,45 @@ class EngineDialog:
         if ok:
             self.status.configure(text="可用：这个解释器里有 marker", fg=GOOD)
             self.app.settings["engine_python"] = python
+            self.app.settings["engine_dir"] = str(Path(python).parent.parent)
             save_settings(self.app.settings)
             self.app.engine = Engine(python=Path(python), source="设置里指定")
             self.app._apply_engine(self.app.engine)
         else:
             self.status.configure(text="不可用：这个解释器里没有 marker，或启动失败", fg=BAD)
 
-    def _auto_install(self) -> None:
+    def _start(self, fresh: bool) -> None:
         if self._installing:
             return
         self._installing = True
         self.install_btn.configure(state="disabled")
-        self.status.configure(text="正在准备：uv → Python → marker-pdf…", fg=MUTED)
+        self.rebuild_btn.configure(state="disabled")
         self.progress.configure(mode="indeterminate")
         self.progress.start(12)
-        target = data_dir() / "engine"
+        self.status.configure(text="正在准备：uv → Python → marker-pdf…", fg=MUTED)
+        target = self._target()
         self._log(f"目标目录：{target}")
 
         def work() -> None:
             ok = False
             try:
-                ok = install_engine(target, self._log, self._on_progress)
-            except Exception as exc:  # noqa: BLE001 - 安装失败要有说法
+                ok = install_engine(target, self._log, self._on_progress, fresh=fresh)
+            except Exception as exc:  # noqa: BLE001
                 self._log(f"安装异常：{type(exc).__name__}: {exc}")
             self.top.after(0, lambda: self._install_done(ok, target))
 
         threading.Thread(target=work, daemon=True).start()
+
+    def _auto_install(self) -> None:
+        self._start(fresh=False)
+
+    def _rebuild(self) -> None:
+        if not messagebox.askyesno(
+                APP_NAME,
+                "清空现有引擎目录后重装？\n\n已经下载的 uv、Python 不会重下，"
+                "但这个目录里的 marker 环境和依赖会删掉重装（约 500 MB）。"):
+            return
+        self._start(fresh=True)
 
     def _install_done(self, ok: bool, target: Path) -> None:
         self._installing = False
@@ -987,25 +1109,29 @@ class EngineDialog:
             self.progress.stop()
             self.progress.configure(mode="determinate", value=100 if ok else 0)
             self.install_btn.configure(state="normal")
+            self.rebuild_btn.configure(state="normal")
         except tk.TclError:
             return
         python = target / "Scripts" / "python.exe"
         if ok and probe_engine(python):
-            self.status.configure(text="引擎准备完成", fg=GOOD)
+            self.app.settings["engine_dir"] = str(target)
+            self.status.configure(text="引擎准备完成（识别模型将在第一次转换时下载）", fg=GOOD)
             self.entry.delete(0, "end")
             self.entry.insert(0, str(python))
             self._probe_done(True, str(python))
         else:
-            self.status.configure(text="准备失败，详情见日志；可以换网络后重试", fg=BAD)
+            self.status.configure(text="准备失败，详情见日志；可以换网络后点“继续准备”", fg=BAD)
+            self._refresh_resume()
 
     def _close(self) -> None:
         if self._installing and not messagebox.askyesno(
-                APP_NAME, "引擎还在准备中，现在关闭窗口会中断后台下载。确定关闭？"):
+                APP_NAME, "引擎还在准备中，现在关闭会中断下载（下次可以接着装）。确定关闭？"):
             return
+        self.app.settings["engine_dir"] = str(self._target())
+        save_settings(self.app.settings)
         self.top.destroy()
 
     def auto_start(self) -> None:
-        """从主界面“还没引擎”的提示里点进来时，直接开始准备。"""
         self.top.after(300, self._auto_install)
 
 

@@ -1,39 +1,57 @@
 PDF2MD —— PDF 转 Markdown / HTML
 ================================
 
-这个程序很小，因为它只装了界面；干活的 marker 引擎和识别模型都是按需加载的。
+程序很小（8.9 MB），因为它只装了界面。真正干活的 marker 引擎和识别模型，
+第一次使用时才联网下载（约 600 MB，一次就好）。
+
+⚠️ 首次使用要联网：uv 16 MB + Python 3.12 30 MB（本机已有就不下）
+   + marker-pdf 及依赖 约 500 MB。装完第一次转换再下识别模型（约 110 MB）。
 
 一、第一次用
-1. 打开 PDF2MD，点“添加 PDF”选好文件，直接点“开始转换”。
-2. 如果还没准备引擎，程序会问你要不要现在准备（一次约 600 MB，需联网）。
-   点“是”之后它会自己完成：
-     · 下载 uv（约 16 MB，找不到就下，国内镜像优先）
-     · 按需装 Python 3.12（本机已有 3.10–3.13 就直接用，没有才装，约 30 MB）
-     · 在 %LOCALAPPDATA%\PDF2MD\engine 建独立环境，装 marker-pdf（约 500 MB）
-   不需要你预装 Python、pip、uv 或 marker，也不会改系统设置。
-3. 之后第一次转换时，识别模型才会下载（快速模式约 110 MB）。进度条会显示“下载模型”。
-4. 想手动准备/重装：右上角“引擎设置”→“一键准备引擎”。
+1. 打开 PDF2MD，点“添加 PDF”选好文件，点“开始转换”。
+2. 程序问你要不要现在准备引擎，点“是”。它会自己完成：
+     · 下载 uv（找不到就下，PyPI 官方 / 清华 / 阿里镜像轮流试）
+     · 找本机的 Python 3.10–3.13，没有就让 uv 装一个 3.12
+     · 在 %LOCALAPPDATA%\PDF2MD\engine 建独立环境装 marker-pdf
+   全程有进度条和日志。不需要预装 Python / pip / uv / marker，也不改系统设置。
+3. 中途关掉、断网、电脑睡眠都没关系：下次打开“引擎设置”，按钮会变成
+   “继续准备引擎”，已经下好的部分不会重来。
+4. 识别模型在第一次转换时才下载，进度条会显示“下载模型”。
 
-二、怎么用
+二、引擎设置（右上角按钮）
+* 引擎目录：默认 %LOCALAPPDATA%\PDF2MD\engine，可以改到别的盘。
+* 继续准备：检测到上次中断时出现。
+* 清空重建：旧引擎（1.x）或导入失败时用，会删掉环境重装。
+* 打开日志：%LOCALAPPDATA%\PDF2MD\logs\，每一步的耗时和下载源都记在这里，
+  反馈问题时直接发这个文件。
+* 目录不可写：程序会明确提示，换个目录或用便携模式即可。
+
+三、怎么用
 * 把 PDF 拖进窗口，或者点“添加 PDF”。
 * 选保存位置（源文件旁 / 指定目录）、输出格式（Markdown、HTML）。
 * 转换模式：
-  快速（推荐 CPU）：Indra ONNX 版面 + 行级 OCR，体积小、纯 CPU 也快。
+  快速（推荐 CPU）：Indra ONNX 版面 + 行级 OCR，纯 CPU 也快。
   无 OCR：只取 PDF 文字层，最快，扫描件不适合。
   均衡：表格/公式/中文排版更准，但要 Surya VLM 大模型和 llama-server，慢。
-* 点“开始转换”。输出是一人一个文件夹：<文件名>.md、<文件名>.html、<文件名>_meta.json，
-  外加提取出来的图片。
+* 点“开始转换”。输出是一人一个文件夹：<文件名>.md、<文件名>.html、
+  <文件名>_meta.json，外加提取出来的图片。
 
-三、命令行（可选）
-  PDF2MD.exe --engine-check
-  PDF2MD.exe --convert "D:\a.pdf" "D:\b.pdf" --out D:\out --mode fast --pages 1-5
+四、命令行（可选）
+  PDF2MD.exe --install-engine            准备引擎（断点续装）
+  PDF2MD.exe --install-engine --rebuild  清空引擎目录后重装
+  PDF2MD.exe --engine-check              查看引擎位置
+  PDF2MD.exe --bootstrap-debug           自举诊断
+  PDF2MD.exe --convert "D:\a.pdf" --out D:\out --mode fast --pages 1-5
 
-四、便携模式
-在 PDF2MD.exe 旁边放一个空文件 pdf2md.portable，设置和日志就写到 exe 旁的 data\ 里。
+五、便携模式
+在 PDF2MD.exe 旁边放一个空文件 pdf2md.portable，设置、日志、引擎就写到
+exe 旁的 data\ 里。
 
-五、数据位置
+六、数据位置
   %LOCALAPPDATA%\PDF2MD\settings.json   设置
-  %LOCALAPPDATA%\PDF2MD\logs\           转换日志
-  %LOCALAPPDATA%\PDF2MD\engine\         自动安装的 marker 环境（如果安装过）
+  %LOCALAPPDATA%\PDF2MD\logs\           运行日志
+  %LOCALAPPDATA%\PDF2MD\engine\         转换引擎（可在设置里改）
+  %LOCALAPPDATA%\PDF2MD\bin\            自下载的 uv
 
-卸载时不会动已下载的模型缓存（%USERPROFILE%\.cache\huggingface 等）。
+卸载时会问要不要删除 %LOCALAPPDATA%\PDF2MD（含约 600 MB 的引擎）。
+已下载的模型缓存在 %USERPROFILE%\.cache，卸载不动，重装后能直接复用。

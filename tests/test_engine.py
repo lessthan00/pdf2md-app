@@ -13,7 +13,8 @@ from pathlib import Path
 import pytest
 
 from pdf2md import engine as engine_module
-from pdf2md.engine import ConversionJob, Engine, discover_engine, probe_engine
+from pdf2md.engine import (ConversionJob, Engine, discover_engine, probe_engine,
+                           smoke_engine)
 
 
 def write_worker(path: Path, body: str) -> Path:
@@ -169,3 +170,49 @@ def test_uv_path_returns_existing_executable():
     found = engine_module.uv_path()
     if found is not None:
         assert Path(found).is_file()
+
+
+def test_discover_uses_engine_dir(tmp_path, monkeypatch):
+    engine_py = tmp_path / "engine" / "Scripts" / "python.exe"
+    engine_py.parent.mkdir(parents=True)
+    engine_py.write_bytes(b"MZ")
+    monkeypatch.delenv("PDF2MD_ENGINE_PYTHON", raising=False)
+    monkeypatch.setattr(engine_module, "probe_version",
+                        lambda path: "2.2.1" if str(path) == str(engine_py) else None)
+    found = discover_engine("", str(tmp_path / "engine"))
+    assert found is not None
+    assert found.python == engine_py
+    assert found.source == "设置里的引擎目录"
+
+
+def _fake_run(stdout: str, returncode: int = 0, stderr: str = ""):
+    class Result:
+        pass
+
+    result = Result()
+    result.returncode = returncode
+    result.stdout = stdout
+    result.stderr = stderr
+    return lambda *a, **k: result
+
+
+def test_smoke_engine_ok(monkeypatch):
+    monkeypatch.setattr(engine_module.subprocess, "run", _fake_run("2.2.1\n"))
+    ok, note = smoke_engine(Engine(python=Path("python.exe")))
+    assert ok is True
+    assert "2.2.1" in note
+
+
+def test_smoke_engine_old_version_warns(monkeypatch):
+    monkeypatch.setattr(engine_module.subprocess, "run", _fake_run("1.9.0\n"))
+    ok, note = smoke_engine(Engine(python=Path("python.exe")))
+    assert ok is True
+    assert "偏旧" in note
+
+
+def test_smoke_engine_import_failure(monkeypatch):
+    monkeypatch.setattr(engine_module.subprocess, "run",
+                        _fake_run("", returncode=1, stderr="ModuleNotFoundError: marker"))
+    ok, note = smoke_engine(Engine(python=Path("python.exe")))
+    assert ok is False
+    assert "marker" in note

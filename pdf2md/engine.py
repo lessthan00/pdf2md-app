@@ -116,7 +116,8 @@ def probe_engine(python: str | Path) -> bool:
     return probe_version(python) is not None
 
 
-def _candidates(preferred: str | Path | None) -> Iterable[tuple[Path, str]]:
+def _candidates(preferred: str | Path | None,
+                engine_path: str | Path | None = None) -> Iterable[tuple[Path, str]]:
     seen: set[str] = set()
 
     def pick(path: Path | str | None, source: str):
@@ -140,6 +141,7 @@ def _candidates(preferred: str | Path | None) -> Iterable[tuple[Path, str]]:
     yield from filter(None, (
         pick(os.environ.get("PDF2MD_ENGINE_PYTHON"), "环境变量 PDF2MD_ENGINE_PYTHON"),
         pick(preferred, "设置的路径"),
+        pick(engine_path, "设置里的引擎目录"),
         pick(data_dir() / "engine", "本程序自动安装的引擎"),
         pick(Path.home() / "marker-env", "用户目录 marker-env"),
         pick(sys.executable, "当前解释器"),
@@ -148,9 +150,10 @@ def _candidates(preferred: str | Path | None) -> Iterable[tuple[Path, str]]:
     ))
 
 
-def discover_engine(preferred: str | Path | None = None) -> Engine | None:
-    """按优先级找引擎：指定路径 → 自动安装的 → marker-env → 当前/PATH 解释器。"""
-    for path, source in _candidates(preferred):
+def discover_engine(preferred: str | Path | None = None,
+                    engine_path: str | Path | None = None) -> Engine | None:
+    """按优先级找引擎：指定路径 → 引擎目录 → 自动安装的 → marker-env → 当前/PATH。"""
+    for path, source in _candidates(preferred, engine_path):
         version = probe_version(path)
         if version:
             return Engine(python=path, source=source, version=version)
@@ -166,14 +169,49 @@ def uv_path() -> str | None:
 
 
 def install_engine(target: Path, on_log: LogCallback | None = None,
-                   on_progress=None, python: str | None = None) -> bool:
+                   on_progress=None, python: str | None = None,
+                   fresh: bool = False) -> bool:
     """准备 marker 环境：uv → Python（没有就装）→ venv → marker-pdf。
 
-    委托给 bootstrap，那里处理多来源下载和国内镜像。
+    委托给 bootstrap，那里处理断点、多来源下载、失败分类和国内镜像。
     """
     from .bootstrap import install_engine as _install
 
-    return _install(Path(target), on_log=on_log, on_progress=on_progress, python=python)
+    return _install(Path(target), on_log=on_log, on_progress=on_progress,
+                    python=python, fresh=fresh)
+
+
+MIN_SUPPORTED_VERSION = (2, 0)
+
+
+def smoke_engine(engine: Engine) -> tuple[bool, str]:
+    """拽一下真环境：import marker（不只查元数据），顺便报版本兼容性。
+
+    返回值：(能用吗, 说明)。发现旧版引擎时说明里带提示。
+    """
+    code = (
+        "import importlib.metadata as m;"
+        "import marker, marker.converters.pdf;"
+        "print(m.version('marker-pdf'))"
+    )
+    try:
+        result = subprocess.run(
+            [str(engine.python), "-c", code], capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=180, env=engine_env(),
+            **_no_window(),
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, f"启动失败：{exc}"
+    if result.returncode != 0:
+        tail = (result.stderr or result.stdout or "").strip().splitlines()
+        return False, (tail[-1][:200] if tail else f"退出码 {result.returncode}")
+    version = (result.stdout or "").strip().splitlines()
+    version_text = version[-1].strip() if version else ""
+    parts = tuple(int("".join(ch for ch in chunk if ch.isdigit()) or 0)
+                  for chunk in version_text.split(".")[:2])
+    if parts and parts < MIN_SUPPORTED_VERSION:
+        return True, f"marker {version_text} 偏旧（需要 2.x），建议在“引擎设置”里重建"
+    return True, f"marker {version_text} 可用"
 
 
 def worker_script() -> Path | None:

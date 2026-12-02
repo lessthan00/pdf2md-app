@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import pytest
 
@@ -83,3 +84,28 @@ def test_data_dir_falls_back_when_localappdata_is_blocked(tmp_path, monkeypatch)
     path = settings_module.data_dir()
     assert path.is_dir()
     assert path.parent == home
+
+
+def test_probe_writable_creates_and_removes(tmp_path):
+    target = tmp_path / "a" / "b"
+    assert settings_module.probe_writable(target) is True
+    assert target.is_dir()
+    assert not (target / ".pdf2md-probe").exists()
+
+
+def test_probe_writable_rejects_file_path(tmp_path):
+    blocked = tmp_path / "file"
+    blocked.write_text("x", encoding="utf-8")
+    assert settings_module.probe_writable(blocked) is False
+
+
+def test_data_dir_never_uses_temp(tmp_path, monkeypatch):
+    import tempfile
+
+    monkeypatch.setattr(settings_module, "probe_writable", lambda path: False)
+    monkeypatch.setattr(settings_module, "is_portable", lambda: False)
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local"))
+    path = settings_module.data_dir()
+    # 都不可写时返回首选路径（让写操作显式失败），而不是退到临时目录
+    assert path == tmp_path / "local" / settings_module.APP_DIR_NAME
+    assert path != Path(tempfile.gettempdir()) / settings_module.APP_DIR_NAME
