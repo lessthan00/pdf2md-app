@@ -43,14 +43,36 @@ def is_portable() -> bool:
     return (app_root() / PORTABLE_MARKER).exists()
 
 
+def _usable(path: Path) -> bool:
+    """目录能建、能写吗？受限环境（只读用户目录、AppContainer）里要能退到别处。"""
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+        probe = path / ".write-probe"
+        probe.write_bytes(b"")
+        probe.unlink()
+        return True
+    except OSError:
+        return False
+
+
 def data_dir() -> Path:
     if is_portable():
-        base = app_root() / "data"
-    else:
-        local = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA")
-        base = Path(local) / APP_DIR_NAME if local else Path.home() / f".{APP_DIR_NAME.lower()}"
-    base.mkdir(parents=True, exist_ok=True)
-    return base
+        portable = app_root() / "data"
+        if _usable(portable):
+            return portable
+    local = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA")
+    candidates = [
+        Path(local) / APP_DIR_NAME if local else None,
+        Path.home() / f".{APP_DIR_NAME.lower()}",
+        Path(tempfile.gettempdir()) / APP_DIR_NAME,
+    ]
+    for candidate in candidates:
+        if candidate and _usable(candidate):
+            return candidate
+    # 实在没地方写：返回最后一个候选，后面的操作会自己报错
+    fallback = Path(tempfile.gettempdir()) / APP_DIR_NAME
+    fallback.mkdir(parents=True, exist_ok=True)
+    return fallback
 
 
 def log_dir() -> Path:

@@ -41,18 +41,45 @@ Hugging Face 的模型下载）解析成 `progress` 事件，其余字节原样�
 
 进度去重：同一 `desc` 的 `(n,total)` 或百分比没变就不发，避免刷屏。
 
-## 引擎发现顺序
+## 引擎自举（`pdf2md/bootstrap.py`）
 
-`pdf2md.engine.discover_engine(preferred)`：
+目标机器上**可能什么都没有**：没有 Python、没有 pip、没有 uv、没有 marker。
+所以第一次使用是一条完整的自举链，全部装进程序自己的数据目录，不动系统环境：
+
+```
+GUI / CLI --install-engine
+        │
+        ├─ 1. 找 uv：环境变量 PDF2MD_UV → PATH → data\bin → ~\.local\bin → ~/.cargo/bin
+        │     都没有 → 下载（16 MB）
+        │       来源1  PyPI wheel（官方 → 清华 → 阿里镜像），取 data/scripts/uv.exe
+        │       来源2  GitHub release latest 的 uv-x86_64-pc-windows-msvc.zip
+        │       下完解压后跑 `uv --version` 自检，失败就换下一个来源
+        │
+        ├─ 2. 找 Python：`uv python find` 依次试 3.12 / 3.11 / 3.13 / 3.10
+        │     一个都没有 → `uv python install 3.12`（python-build-standalone，约 30 MB）
+        │
+        ├─ 3. `uv venv <data>\engine --python <那个解释器>`（独立环境，不碰系统 Python）
+        │
+        └─ 4. `uv pip install marker-pdf`，PyPI 官方失败 → 清华 → 阿里
+              装完 `importlib.metadata.version('marker-pdf')` 验证
+```
+
+进度怎么回传：每一步产生的 uv 输出按行喂给日志；直接下载（uv 本体）用
+`on_progress(stage, pct, total)` 报百分比，界面上就是进度条。
+
+## 引擎发现（只是提速，不是前提）
+
+有现成环境就不用再装，`pdf2md.engine.discover_engine(preferred)` 按顺序找：
 
 1. 环境变量 `PDF2MD_ENGINE_PYTHON`
 2. 界面里指定的路径（存在设置里）
-3. `%LOCALAPPDATA%\PDF2MD\engine`（“自动安装引擎”装的）
-4. `%USERPROFILE%\marker-env`（本机现在用的就是这个）
+3. `%LOCALAPPDATA%\PDF2MD\engine`（自举装的）
+4. `%USERPROFILE%\marker-env`（如果用户本来就有）
 5. 当前解释器、PATH 里的 `python` / `python3`
 
 每个候选都用 `python -c "importlib.metadata.version('marker-pdf')"` 探测，
-带 60 秒超时和 (路径, mtime) 缓存，避免每次都起进程。
+带 60 秒超时和 (路径, mtime) 缓存。都找不到 → 界面提示“现在准备引擎吗”，
+走上面的自举链。
 
 ## 模型
 

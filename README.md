@@ -1,15 +1,21 @@
 # PDF2MD —— 小前端 + marker 引擎 + 模型按需下载
 
 把 PDF 转成 Markdown / HTML 的 Windows 桌面小工具。界面很轻（tkinter，零第三方依赖），
-干活的是本机的 [marker-pdf](https://github.com/datalab-to/marker)，模型第一次转换时才下载。
+干活的是 [marker-pdf](https://github.com/datalab-to/marker)。
+
+**不假设目标机器上有什么**：不需要预装 Python、pip、uv 或 marker。第一次用时程序自己
+下载 uv（约 16 MB）→ 按需装 Python 3.12（约 30 MB）→ 在数据目录里建独立环境装
+marker-pdf（约 500 MB）。模型等第一次转换时才下载。
 
 **安装包只有 8.9 MB** —— 因为里面根本没有引擎和模型，只有界面。
 
 | 东西 | 在哪 | 多大 |
 | --- | --- | --- |
-| GUI 安装包 | `dist/PDF2MD-Setup-2.0.0.exe` | **8.9 MB** |
+| GUI 安装包 | `dist/PDF2MD-Setup-2.1.0.exe` | **8.9 MB** |
 | 安装后占盘 | `%LOCALAPPDATA%\Programs\PDF2MD` | 35 MB |
-| marker 引擎 | 你已有的 `~\marker-env`，或程序现装 | 约 0.5 GB（不随包发） |
+| uv（自下载） | `%LOCALAPPDATA%\PDF2MD\bin\uv.exe` | 16 MB |
+| Python 3.12（本机没有才装） | uv 的 python 目录 | 30 MB |
+| marker 环境 | `%LOCALAPPDATA%\PDF2MD\engine` | 约 0.5 GB |
 | 识别模型（快速模式） | `~/.cache/huggingface` | 约 110 MB（首次转换下载） |
 | 识别模型（均衡/精准） | 同上 + llama-server | 约 2–3 GB（按需，未内置） |
 
@@ -17,9 +23,11 @@
 
 1. **前端零依赖**：tkinter + 标准库。HTML 预览是自带的 Markdown 渲染器（`pdf2md/md2html.py`），
    不引 markdown-it / pygments 之类。
-2. **引擎不在包里**：`pdf2md/engine.py` 按顺序找现成的 marker 解释器——
-   环境变量 → 用户指定 → 程序自己的 `data\engine` → `~\marker-env` → 当前解释器 → PATH。
-   找不到时，界面里点一下“自动安装引擎”用 `uv` 在独立环境里现装，不碰系统 Python。
+2. **引擎自举，不靠用户预装**：`pdf2md/bootstrap.py` 按顺序准备
+   uv（有就用，没有从 PyPI wheel / 国内镜像 / GitHub 下）→ Python
+   （找到系统的 3.10–3.13 就用，一个都没有就让 uv 装 3.12）→ `uv venv` 独立环境
+   → `uv pip install marker-pdf`（官方源失败自动换清华/阿里镜像）。
+   `engine.py` 仍会优先复用机器上已有的 marker（比如 `~\marker-env`），但那只是提速，不是前提。
 3. **模型按需下载**：转换前 worker 只做一次模型检查，缺什么交给 marker/Indra 自己从
    Hugging Face 拉，进度通过 stderr 代理解析成界面进度条（“下载模型 45%”）。
 4. **转换跑在独立进程里**：GUI 进程不加载 torch/onnx，启动快、崩了也不连累界面，
@@ -41,7 +49,7 @@ pdf2md-app/
 ├─ packaging/             launcher.py、图标、版本信息、快速上手
 ├─ installer/pdf2md.nsi   NSIS 安装包脚本
 ├─ scripts/               build.py（打包）、make_icon.py（生成图标）
-├─ tests/                 pytest：57 个用例
+├─ tests/                 pytest：75 个用例
 └─ docs/                  ARCHITECTURE.md、VERIFY.md
 ```
 
@@ -50,10 +58,14 @@ pdf2md-app/
 **界面**：拖 PDF 进窗口 → 选输出格式/模式 → 开始转换。每个 PDF 一个文件夹：
 `<名字>.md`、`<名字>.html`、`<名字>_meta.json` 和提取出来的图片。
 
+第一次点“开始转换”时如果还没有引擎，程序会问要不要现在准备（一次约 600 MB），
+点“是”后弹窗里能看到 uv / Python / marker-pdf 每一步的进度。
+
 **命令行**（同一个 exe，无需界面）：
 
 ```bat
-PDF2MD.exe --engine-check
+PDF2MD.exe --install-engine          :: 准备引擎（自动装 uv / Python / marker-pdf）
+PDF2MD.exe --engine-check            :: 看看引擎在哪
 PDF2MD.exe --convert "D:\a.pdf" "D:\b.pdf" --out D:\out --mode fast --pages 1-5
 ```
 
@@ -76,7 +88,7 @@ uv venv .venv-build --python 3.12
 uv pip install --python .venv-build/Scripts/python.exe pyinstaller pytest
 python scripts/make_icon.py                 # 生成 pdf2md.ico
 python scripts/build.py                     # onedir exe + NSIS 安装包
-python -m pytest -q                         # 57 passed
+python -m pytest -q                         # 73 passed
 ```
 
 默认打 **onedir**：onefile 每次启动都要把十几 MB 解压到 `%TEMP%`，在受限环境里

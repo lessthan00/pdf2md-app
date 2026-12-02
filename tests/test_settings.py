@@ -67,3 +67,19 @@ def test_portable_mode(tmp_path, monkeypatch):
     monkeypatch.setattr(settings_module, "is_portable", lambda: True)
     assert settings_module.data_dir() == exe_dir / "data"
     assert settings_module.data_dir().is_dir()
+
+
+def test_data_dir_falls_back_when_localappdata_is_blocked(tmp_path, monkeypatch):
+    blocked = tmp_path / "blocked"
+    blocked.write_text("这里是文件，不是目录", encoding="utf-8")
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("LOCALAPPDATA", str(blocked))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr(settings_module, "is_portable", lambda: False)
+    monkeypatch.setattr(settings_module, "app_root", lambda: tmp_path / "app")
+
+    path = settings_module.data_dir()
+    assert path.is_dir()
+    assert path.parent == home

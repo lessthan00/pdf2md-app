@@ -7,7 +7,7 @@ SetCompressor /SOLID lzma
 SetCompressorDictSize 32
 
 !define APP_NAME "PDF2MD"
-!define APP_VERSION "2.0.0"
+!define APP_VERSION "2.1.0"
 !define APP_EXE "PDF2MD.exe"
 !define APP_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\PDF2MD"
 
@@ -25,7 +25,7 @@ BrandingText "${APP_NAME} ${APP_VERSION} · PDF → Markdown / HTML"
 !define MUI_ICON "..\pdf2md.ico"
 !define MUI_UNICON "..\pdf2md.ico"
 !define MUI_WELCOMEPAGE_TITLE "${APP_NAME} 安装向导"
-!define MUI_WELCOMEPAGE_TEXT "这个安装包很小：里面只有图形界面。$\r$\n$\r$\n转换用的 marker 引擎和识别模型不随安装包分发，程序会找到你电脑上已有的 marker，或者在第一次转换时用 uv 现装、按需下载模型。$\r$\n$\r$\n点“下一步”继续。"
+!define MUI_WELCOMEPAGE_TEXT "这个安装包很小：里面只有图形界面。$\r$\n$\r$\n不需要预装 Python、pip、uv 或 marker。第一次使用时程序会自己下载 uv、按需安装 Python 3.12，并在自己的数据目录里装 marker-pdf（约 600 MB，一次就好）；识别模型等到第一次转换再下载。$\r$\n$\r$\n点“下一步”继续。"
 !define MUI_FINISHPAGE_RUN "$INSTDIR\${APP_EXE}"
 !define MUI_FINISHPAGE_RUN_TEXT "现在启动 ${APP_NAME}"
 !define MUI_FINISHPAGE_SHOWREADME "$INSTDIR\快速上手.txt"

@@ -16,6 +16,30 @@ from pathlib import Path
 from . import APP_NAME, __version__
 
 
+def _install_engine(target: str | None) -> int:
+    """准备引擎：uv → Python（缺了就装）→ 独立环境 → marker-pdf。"""
+    from .bootstrap import install_engine
+    from .settings import data_dir
+
+    dest = Path(target).expanduser() if target else data_dir() / "engine"
+    print(f"目标目录：{dest}")
+
+    def on_log(line: str) -> None:
+        print(f"  {line}", flush=True)
+
+    def on_progress(stage: str, pct: int, total: int) -> None:
+        if total:
+            print(f"\r  {stage} {pct}%   ", end="", flush=True)
+
+    ok = install_engine(dest, on_log=on_log, on_progress=on_progress)
+    print()
+    if ok:
+        print(f"引擎已就绪：{dest / 'Scripts' / 'python.exe'}")
+        return 0
+    print("引擎准备失败，看上面的日志", file=sys.stderr)
+    return 1
+
+
 def _engine_check(engine_python: str | None) -> int:
     from .engine import discover_engine
 
@@ -107,6 +131,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--version", action="version", version=f"{APP_NAME} {__version__}")
     parser.add_argument("--selftest", action="store_true", help="建好界面立刻退出，用于打包自检")
     parser.add_argument("--engine-check", action="store_true", help="探测 marker 引擎")
+    parser.add_argument("--install-engine", action="store_true",
+                        help="准备转换引擎：自动装 uv / Python / marker-pdf（联网）")
+    parser.add_argument("--engine-dir", metavar="DIR", help="--install-engine 的安装目录")
+    parser.add_argument("--bootstrap-debug", action="store_true",
+                        help="打印自举环境诊断信息（uv / Python 查找情况）")
     parser.add_argument("--engine", metavar="PYTHON", help="指定引擎的 python.exe")
     parser.add_argument("--convert", nargs="+", metavar="PDF", help="不开界面，直接转换")
     parser.add_argument("--out", metavar="DIR", help="--convert 的输出根目录")
@@ -116,6 +145,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--no-images", action="store_true", help="不提取图片")
     args = parser.parse_args(argv)
 
+    if args.bootstrap_debug:
+        from .bootstrap import debug_report
+
+        for line in debug_report():
+            print(line)
+        return 0
+    if args.install_engine:
+        return _install_engine(args.engine_dir)
     if args.engine_check:
         return _engine_check(args.engine)
     if args.convert:

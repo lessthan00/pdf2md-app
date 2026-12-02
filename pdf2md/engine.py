@@ -17,7 +17,6 @@ import shutil
 import subprocess
 import sys
 import threading
-import time
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
@@ -159,90 +158,22 @@ def discover_engine(preferred: str | Path | None = None) -> Engine | None:
 
 
 def uv_path() -> str | None:
-    """找一个可用的 uv（自动安装引擎要用）。"""
-    found = shutil.which("uv")
-    if found:
-        return found
-    guesses = [
-        Path.home() / ".local" / "bin" / ("uv.exe" if os.name == "nt" else "uv"),
-        Path.home() / ".cargo" / "bin" / ("uv.exe" if os.name == "nt" else "uv"),
-    ]
-    local = os.environ.get("LOCALAPPDATA")
-    if local:
-        guesses.insert(0, Path(local) / "uv" / "uv.exe")
-    for guess in guesses:
-        if guess.is_file():
-            return str(guess)
-    return None
+    """本机可用的 uv（自动下载逻辑在 bootstrap 里，这里只查已有）。"""
+    from .bootstrap import find_uv
+
+    found = find_uv()
+    return str(found) if found else None
 
 
-def _stream(args: list[str], on_log: LogCallback | None, timeout: float | None = None) -> int:
-    """把子进程输出按行喂给界面日志。"""
-    try:
-        proc = subprocess.Popen(
-            args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            text=True, encoding="utf-8", errors="replace", bufsize=1,
-            env=engine_env(), **_no_window(),
-        )
-    except OSError as exc:
-        if on_log:
-            on_log(f"启动失败：{exc}")
-        return 1
+def install_engine(target: Path, on_log: LogCallback | None = None,
+                   on_progress=None, python: str | None = None) -> bool:
+    """准备 marker 环境：uv → Python（没有就装）→ venv → marker-pdf。
 
-    assert proc.stdout is not None
-    started = time.time()
-    try:
-        for raw in proc.stdout:
-            line = raw.replace("\r", "").rstrip()
-            if line.strip() and on_log:
-                on_log(line)
-            if timeout and time.time() - started > timeout:
-                proc.kill()
-                if on_log:
-                    on_log("超时，已终止")
-                break
-    finally:
-        proc.stdout.close()
-    return proc.wait()
+    委托给 bootstrap，那里处理多来源下载和国内镜像。
+    """
+    from .bootstrap import install_engine as _install
 
-
-def install_engine(uv: str, target: Path, on_log: LogCallback | None = None) -> bool:
-    """用 uv 在 target 下建独立环境并装 marker-pdf（联网，几百 MB）。"""
-    target = Path(target)
-    python = target / "Scripts" / "python.exe"
-
-    def log(text: str) -> None:
-        if on_log:
-            on_log(text)
-
-    if python.is_file() and probe_engine(python):
-        log("这个目录里已经有可用的 marker 了")
-        return True
-
-    log(f"① 建独立环境：{target}")
-    if not (target / "Scripts" / "python.exe").is_file():
-        code = _stream([uv, "venv", str(target), "--python", "3.12"], log)
-        if code != 0:
-            log(f"建环境失败（uv 退出码 {code}）")
-            return False
-    python = target / "Scripts" / "python.exe"
-    if not python.is_file():
-        log("环境里没有 python.exe，可能 uv 版本太老")
-        return False
-
-    log("② 安装 marker-pdf（首次约 300–600 MB，取决于网络）")
-    code = _stream([uv, "pip", "install", "--python", str(python), "marker-pdf"], log)
-    if code != 0:
-        log(f"安装失败（uv 退出码 {code}）")
-        return False
-
-    log("③ 验证")
-    version = probe_version(python)
-    if version:
-        log(f"完成：marker-pdf {version}")
-        return True
-    log("安装后仍探测不到 marker-pdf，请查看上面的输出")
-    return False
+    return _install(Path(target), on_log=on_log, on_progress=on_progress, python=python)
 
 
 def worker_script() -> Path | None:

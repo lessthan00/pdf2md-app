@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "pdf2md"
-version = "2.0.0"
+version = "2.1.0"
 description = "PDF2MD —— 小前端 + marker 引擎的 PDF → Markdown/HTML 桌面工具，引擎与模型按需下载"
 readme = "README.md"
 requires-python = ">=3.10"

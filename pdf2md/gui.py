@@ -414,7 +414,7 @@ class PDF2MDApp:
             save_settings(self.settings)
         else:
             self.engine_dot.configure(fg=BAD)
-            self.engine_label.configure(text="未找到 marker 引擎", fg=BAD)
+            self.engine_label.configure(text="还没准备转换引擎 · 点“引擎设置”", fg=BAD)
         self._refresh_start()
 
     def _open_engine_dialog(self) -> None:
@@ -560,7 +560,13 @@ class PDF2MDApp:
         if self.worker and self.worker.is_alive():
             return
         if not self.engine:
-            messagebox.showwarning(APP_NAME, "没有找到 marker 引擎，请先点“引擎设置”。")
+            if messagebox.askyesno(
+                    APP_NAME,
+                    "还没有准备转换引擎。\n\n"
+                    "程序会自动下载 uv、按需装 Python 3.12，再装 marker-pdf，"
+                    "首次约 600 MB，只需要一次。现在开始准备吗？"):
+                dialog = EngineDialog(self.root, self)
+                dialog.auto_start()
             return
         if not self.files:
             return
@@ -832,24 +838,32 @@ class PDF2MDApp:
 
 
 class EngineDialog:
+    """引擎设置：自动准备（uv → Python → marker-pdf）或手工指定解释器。"""
+
     def __init__(self, parent: tk.Tk, app: PDF2MDApp) -> None:
         self.app = app
         self.top = tk.Toplevel(parent)
         self.top.title("引擎设置")
         self.top.configure(bg=CARD)
-        self.top.geometry("640x430")
+        self.top.geometry("680x540")
         self.top.transient(parent)
         self.top.grab_set()
         self.top.resizable(False, False)
+        self._installing = False
 
         wrap = tk.Frame(self.top, bg=CARD, padx=20, pady=16)
         wrap.pack(fill="both", expand=True)
 
-        tk.Label(wrap, text="marker 引擎不随安装包分发，这里指定它的 Python 解释器。",
+        tk.Label(wrap, text="转换引擎不随安装包分发，用的时候再准备。",
                  bg=CARD, fg=TEXT, font=("Microsoft YaHei UI", 10, "bold"), anchor="w").pack(fill="x")
-        tk.Label(wrap, text="引擎和模型都放在它自己的环境里，不会改系统设置；第一次转换时模型会联网下载。",
-                 bg=CARD, fg=MUTED, font=("Microsoft YaHei UI", 8), anchor="w",
-                 wraplength=580, justify="left").pack(fill="x", pady=(4, 12))
+        tk.Label(
+            wrap,
+            text=("点下面的按钮，程序会自己下载 uv（约 16 MB）、按需装 Python 3.12（约 30 MB），"
+                  "再在数据目录里建独立环境装 marker-pdf（约 500 MB）。\n"
+                  "不需要本机预装 Python、pip 或 marker，也不改系统设置；识别模型在第一次转换时才下载。"),
+            bg=CARD, fg=MUTED, font=("Microsoft YaHei UI", 8), anchor="w",
+            wraplength=620, justify="left",
+        ).pack(fill="x", pady=(4, 12))
 
         row = tk.Frame(wrap, bg=CARD)
         row.pack(fill="x")
@@ -861,35 +875,61 @@ class EngineDialog:
 
         self.status = tk.Label(wrap, text="", bg=CARD, fg=MUTED, anchor="w",
                                font=("Microsoft YaHei UI", 9))
-        self.status.pack(fill="x", pady=(10, 0))
+        self.status.pack(fill="x", pady=(10, 6))
 
-        tip = (
-            "没有引擎？在目标电脑上一键准备（需要联网，装到独立环境，不碰系统 Python）：\n"
-            "  uv venv \"%USERPROFILE%\\marker-env\" --python 3.12\n"
-            "  uv pip install --python \"%USERPROFILE%\\marker-env\\Scripts\\python.exe\" marker-pdf"
-        )
-        box = tk.Text(wrap, height=5, bg="#0f172a", fg="#cbd5e1", bd=0,
-                      font=("Cascadia Mono", 8), padx=10, pady=8, wrap="none")
-        box.pack(fill="x", pady=(14, 0))
-        box.insert("1.0", tip)
-        box.configure(state="disabled")
+        self.progress = ttk.Progressbar(wrap, mode="determinate", maximum=100)
+        self.progress.pack(fill="x", pady=(0, 10))
+
+        self.log = tk.Text(wrap, height=9, bg="#0f172a", fg="#cbd5e1", bd=0,
+                           font=("Cascadia Mono", 8), padx=10, pady=8, wrap="word")
+        self.log.pack(fill="both", expand=True)
+        self.log.configure(state="disabled")
 
         btns = tk.Frame(wrap, bg=CARD)
-        btns.pack(fill="x", pady=(14, 0))
-        ttk.Button(btns, text="自动安装引擎（需联网）", command=self._auto_install).pack(side="left")
-        ttk.Button(btns, text="关闭", command=self.top.destroy).pack(side="right")
+        btns.pack(fill="x", pady=(12, 0))
+        self.install_btn = ttk.Button(btns, text="一键准备引擎（联网约 600 MB）",
+                                      command=self._auto_install)
+        self.install_btn.pack(side="left")
+        self.close_btn = ttk.Button(btns, text="关闭", command=self._close)
+        self.close_btn.pack(side="right")
+        self.top.protocol("WM_DELETE_WINDOW", self._close)
 
-        self.log = tk.Text(wrap, height=4, bg="#f6f8fa", fg=TEXT, bd=1, relief="solid",
-                           font=("Microsoft YaHei UI", 8), padx=8, pady=6, wrap="word")
-        self.log.pack(fill="both", expand=True, pady=(12, 0))
-        self.log.configure(state="disabled")
-
+    # ------------------------------------------------------------ 日志
     def _log(self, text: str) -> None:
-        self.log.configure(state="normal")
-        self.log.insert("end", text.rstrip() + "\n")
-        self.log.see("end")
-        self.log.configure(state="disabled")
+        if threading.current_thread() is threading.main_thread():
+            self._append(text)
+        else:
+            self.top.after(0, lambda: self._append(text))
 
+    def _append(self, text: str) -> None:
+        try:
+            self.log.configure(state="normal")
+            self.log.insert("end", text.rstrip() + "\n")
+            self.log.see("end")
+            self.log.configure(state="disabled")
+        except tk.TclError:  # 窗口已经关了
+            pass
+
+    def _on_progress(self, stage: str, pct: int, total: int) -> None:
+        def update() -> None:
+            try:
+                if total:
+                    self.progress.configure(mode="determinate", maximum=100, value=pct)
+                    self.status.configure(text=f"{stage} {pct}%", fg=MUTED)
+                else:
+                    self.progress.configure(mode="indeterminate")
+                    if str(self.progress.cget("mode")) != "indeterminate":
+                        self.progress.start(12)
+                    self.status.configure(text=stage, fg=MUTED)
+            except tk.TclError:
+                pass
+
+        if threading.current_thread() is threading.main_thread():
+            update()
+        else:
+            self.top.after(0, update)
+
+    # ------------------------------------------------------------ 交互
     def _browse(self) -> None:
         path = filedialog.askopenfilename(title="选择引擎的 python.exe",
                                           filetypes=[("Python", "python.exe"), ("所有文件", "*.*")])
@@ -921,30 +961,52 @@ class EngineDialog:
             self.status.configure(text="不可用：这个解释器里没有 marker，或启动失败", fg=BAD)
 
     def _auto_install(self) -> None:
-        uv = uv_path()
-        if not uv:
-            self._log("没有找到 uv。请先安装 uv（powershell -c \"irm https://astral.sh/uv/install.ps1 | iex\"），"
-                      "或按上面两条命令手动准备。")
+        if self._installing:
             return
+        self._installing = True
+        self.install_btn.configure(state="disabled")
+        self.status.configure(text="正在准备：uv → Python → marker-pdf…", fg=MUTED)
+        self.progress.configure(mode="indeterminate")
+        self.progress.start(12)
         target = data_dir() / "engine"
-        self._log(f"开始安装到 {target} …")
-        self.status.configure(text="安装中…", fg=MUTED)
+        self._log(f"目标目录：{target}")
 
         def work() -> None:
-            ok = install_engine(uv, target, self._log)
+            ok = False
+            try:
+                ok = install_engine(target, self._log, self._on_progress)
+            except Exception as exc:  # noqa: BLE001 - 安装失败要有说法
+                self._log(f"安装异常：{type(exc).__name__}: {exc}")
             self.top.after(0, lambda: self._install_done(ok, target))
 
         threading.Thread(target=work, daemon=True).start()
 
     def _install_done(self, ok: bool, target: Path) -> None:
+        self._installing = False
+        try:
+            self.progress.stop()
+            self.progress.configure(mode="determinate", value=100 if ok else 0)
+            self.install_btn.configure(state="normal")
+        except tk.TclError:
+            return
         python = target / "Scripts" / "python.exe"
         if ok and probe_engine(python):
-            self.status.configure(text="安装完成", fg=GOOD)
+            self.status.configure(text="引擎准备完成", fg=GOOD)
             self.entry.delete(0, "end")
             self.entry.insert(0, str(python))
             self._probe_done(True, str(python))
         else:
-            self.status.configure(text="安装失败，详情见下方日志", fg=BAD)
+            self.status.configure(text="准备失败，详情见日志；可以换网络后重试", fg=BAD)
+
+    def _close(self) -> None:
+        if self._installing and not messagebox.askyesno(
+                APP_NAME, "引擎还在准备中，现在关闭窗口会中断后台下载。确定关闭？"):
+            return
+        self.top.destroy()
+
+    def auto_start(self) -> None:
+        """从主界面“还没引擎”的提示里点进来时，直接开始准备。"""
+        self.top.after(300, self._auto_install)
 
 
 def run() -> int:
