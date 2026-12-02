@@ -7,7 +7,7 @@ SetCompressor /SOLID lzma
 SetCompressorDictSize 32
 
 !define APP_NAME "PDF2MD"
-!define APP_VERSION "2.1.1"
+!define APP_VERSION "2.1.2"
 !define APP_EXE "PDF2MD.exe"
 !define APP_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\PDF2MD"
 

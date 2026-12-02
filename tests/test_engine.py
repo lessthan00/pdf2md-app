@@ -13,8 +13,9 @@ from pathlib import Path
 import pytest
 
 from pdf2md import engine as engine_module
-from pdf2md.engine import (ConversionJob, Engine, discover_engine, probe_engine,
-                           smoke_engine)
+from pdf2md.engine import (ConversionJob, Engine, discover_engine, engine_env,
+                           find_llama_server, mode_needs_llama, probe_engine,
+                           resolve_llama_path, smoke_engine)
 
 
 def write_worker(path: Path, body: str) -> Path:
@@ -216,3 +217,88 @@ def test_smoke_engine_import_failure(monkeypatch):
     ok, note = smoke_engine(Engine(python=Path("python.exe")))
     assert ok is False
     assert "marker" in note
+
+
+# ---------------------------------------------------------------- llama-server
+
+
+def _fake_llama(tmp_path: Path) -> Path:
+    exe = tmp_path / "llama-server.exe"
+    exe.write_bytes(b"MZ fake")
+    return exe
+
+
+def test_find_llama_server_uses_configured_path(tmp_path, monkeypatch):
+    exe = _fake_llama(tmp_path)
+    monkeypatch.delenv("PDF2MD_LLAMA_SERVER", raising=False)
+    monkeypatch.delenv("LLAMA_CPP_BINARY", raising=False)
+    monkeypatch.setattr(engine_module.shutil, "which", lambda name: None)
+    assert find_llama_server(str(exe)) == exe
+    assert find_llama_server(str(tmp_path)) == exe  # 填目录也认
+
+
+def test_find_llama_server_uses_env(tmp_path, monkeypatch):
+    exe = _fake_llama(tmp_path)
+    monkeypatch.setenv("PDF2MD_LLAMA_SERVER", str(exe))
+    monkeypatch.setattr(engine_module.shutil, "which", lambda name: None)
+    assert find_llama_server() == exe
+
+
+def test_find_llama_server_falls_back_to_path(tmp_path, monkeypatch):
+    exe = _fake_llama(tmp_path)
+    monkeypatch.delenv("PDF2MD_LLAMA_SERVER", raising=False)
+    monkeypatch.delenv("LLAMA_CPP_BINARY", raising=False)
+    monkeypatch.setattr(engine_module.shutil, "which",
+                        lambda name: str(exe) if name.startswith("llama-server") else None)
+    assert find_llama_server() == exe
+
+
+def test_find_llama_server_returns_none_when_absent(tmp_path, monkeypatch):
+    monkeypatch.delenv("PDF2MD_LLAMA_SERVER", raising=False)
+    monkeypatch.delenv("LLAMA_CPP_BINARY", raising=False)
+    monkeypatch.setattr(engine_module.shutil, "which", lambda name: None)
+    monkeypatch.setattr(engine_module, "data_dir", lambda: tmp_path / "data")
+    monkeypatch.setattr(engine_module.Path, "home", classmethod(lambda cls: tmp_path / "home"))
+    assert find_llama_server() is None
+
+
+def test_engine_env_injects_llama_binary(tmp_path):
+    exe = _fake_llama(tmp_path)
+    env = engine_env(str(exe))
+    assert env["LLAMA_CPP_BINARY"] == str(exe)
+
+
+def test_engine_env_without_llama_keeps_env_clean(monkeypatch):
+    monkeypatch.delenv("LLAMA_CPP_BINARY", raising=False)
+    monkeypatch.setattr(engine_module, "configured_llama_server", lambda settings=None: None)
+    assert "LLAMA_CPP_BINARY" not in engine_env()
+
+
+def test_job_passes_llama_server_to_worker_env(tmp_path, monkeypatch):
+    exe = _fake_llama(tmp_path)
+    worker = write_worker(tmp_path / "llama.py", """
+        import json, os
+        def emit(**kw):
+            print(json.dumps(kw, ensure_ascii=False), flush=True)
+        emit(event="log", line="LLAMA=" + (os.environ.get("LLAMA_CPP_BINARY") or ""))
+        emit(event="done", outputs=[], page_count=0, elapsed=0.1)
+    """)
+    logs: list[str] = []
+    job = make_job(tmp_path, worker, monkeypatch, llama_server=exe, on_log=logs.append)
+    assert job.run() == 0
+    assert any(str(exe) in line for line in logs)
+
+
+def test_mode_needs_llama():
+    assert mode_needs_llama("balanced")
+    assert mode_needs_llama("vllm")
+    assert not mode_needs_llama("fast")
+    assert not mode_needs_llama("no_ocr")
+
+
+def test_resolve_llama_path_is_strict(tmp_path, monkeypatch):
+    """界面里“检测”只认填的那一条，不能偷偷回落到环境变量/PATH。"""
+    monkeypatch.setenv("PDF2MD_LLAMA_SERVER", str(_fake_llama(tmp_path)))
+    assert resolve_llama_path(tmp_path / "missing.exe") is None
+    assert resolve_llama_path(tmp_path / "llama-server.exe") is not None
+    assert resolve_llama_path(str(tmp_path)) is not None

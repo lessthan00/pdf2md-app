@@ -69,3 +69,77 @@ def test_source_mode_disables_out_entry(isolated_settings):
         root.update_idletasks()
     finally:
         root.destroy()
+
+
+# ------------------------------------------------------------ 模式选择前的依赖检查
+
+
+def _mode_values() -> list[str]:
+    return [value for _, value in gui_module.MODE_CHOICES]
+
+
+def test_balanced_mode_without_llama_reverts(isolated_settings, monkeypatch):
+    """没配 llama-server 选均衡模式：提示并退回原来的模式。"""
+    saved = settings_module.load_settings()
+    saved.update(mode="fast", llama_server="")
+    settings_module.save_settings(saved)
+    monkeypatch.setattr(gui_module, "find_llama_server", lambda configured=None: None)
+    monkeypatch.setattr(gui_module.messagebox, "askyesno", lambda *a, **k: False)
+
+    root = tk.Tk()
+    try:
+        app = gui_module.PDF2MDApp(root)
+        app.engine_checking = False
+        app.engine = None
+        app.llama_server = None
+        app.mode_combo.current(_mode_values().index("balanced"))
+        app._on_mode_selected()
+        assert _mode_values()[app.mode_combo.current()] == "fast"
+        root.update_idletasks()
+    finally:
+        root.destroy()
+
+
+def test_balanced_mode_allowed_with_llama(isolated_settings, monkeypatch, tmp_path):
+    saved = settings_module.load_settings()
+    saved.update(mode="fast")
+    settings_module.save_settings(saved)
+    fake = tmp_path / "llama-server.exe"
+    fake.write_bytes(b"MZ")
+    monkeypatch.setattr(gui_module.messagebox, "askyesno", lambda *a, **k: False)
+
+    root = tk.Tk()
+    try:
+        app = gui_module.PDF2MDApp(root)
+        app.engine_checking = False
+        app.engine = gui_module.Engine(python=__import__("sys").executable)
+        app.llama_server = fake
+        app.mode_combo.current(_mode_values().index("balanced"))
+        app._on_mode_selected()
+        assert _mode_values()[app.mode_combo.current()] == "balanced"
+        assert app.settings["mode"] == "balanced"
+        root.update_idletasks()
+    finally:
+        root.destroy()
+
+
+def test_other_mode_without_engine_reverts(isolated_settings, monkeypatch):
+    """没准备引擎选其他模式：提示并退回原来的模式。"""
+    saved = settings_module.load_settings()
+    saved.update(mode="no_ocr")
+    settings_module.save_settings(saved)
+    monkeypatch.setattr(gui_module.messagebox, "askyesno", lambda *a, **k: False)
+
+    root = tk.Tk()
+    try:
+        app = gui_module.PDF2MDApp(root)
+        app.engine_checking = False
+        app.engine = None
+        app.llama_server = None
+        app.mode_combo.current(_mode_values().index("fast"))
+        app._on_mode_selected()
+        assert _mode_values()[app.mode_combo.current()] == "no_ocr"
+        root.update_idletasks()
+    finally:
+        root.destroy()
+

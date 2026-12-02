@@ -103,13 +103,33 @@ uv.exe 下载完要过三关：大小 ≥ 1 MB、文件头是 `MZ`（PE）、能
 带 60 秒超时和 (路径, mtime) 缓存。都找不到 → 界面提示“现在准备引擎吗”，
 走上面的自举链。
 
+## llama-server 发现（只服务均衡/精准模式）
+
+快速/无 OCR 完全不碰它；均衡/精准走 Surya VLM，surya 自己在 import 时读
+`LLAMA_CPP_BINARY`（`surya/settings.py`），必须是可执行文件路径。
+
+`pdf2md.engine.find_llama_server(configured)` 的顺序：
+
+1. 界面“引擎设置”里填的路径（填目录也行，会自动找 `llama-server.exe`）
+2. 环境变量 `PDF2MD_LLAMA_SERVER`
+3. 环境变量 `LLAMA_CPP_BINARY`（surya 原生的名字）
+4. `PATH` 里的 `llama-server` / `llama-server.exe`
+5. 数据目录 `bin`、`~/llama.cpp/build/bin`、`~/llama.cpp`、`~/.cache/llama.cpp`
+
+找到之后：GUI 在起 worker 时把它写进子进程环境 `LLAMA_CPP_BINARY`（`engine_env()`），
+worker 也自己再查一遍（直接跑 worker 时可用）；`--llama-check` 打印同一个结果。
+
+没找到时有两层提示：选“均衡/精准”模式时弹窗并退回原模式；转换日志里再写一次
+“需要 llama-server，失败就改用快速/无 OCR”。装了外部推理服务的话，设
+`SURYA_INFERENCE_URL` 可以不装 llama-server（worker 会跳过二进制检查）。
+
 ## 模型
 
 | 模式 | 需要的模型 | 加载方式 |
 | --- | --- | --- |
 | `no_ocr` | 无（只读 PDF 文字层） | — |
 | `fast` / `indra` | `datalab-to/indra-ocr`（约 110 MB，ONNX） | `indra_ocr.models.model_dir()` 触发下载 |
-| `balanced` / `vllm` | `datalab-to/surya-ocr-2.5`（GGUF，2–3 GB）+ llama-server | surya 推理后端按需启动 |
+| `balanced` / `vllm` | `datalab-to/surya-ocr-2.5`（GGUF，2–3 GB）+ llama-server | surya 推理后端按需启动；llama-server 路径由上面的发现链提供 |
 
 worker 在转换前调用一次 `model_dir()`：已缓存就秒回（`local_files_only`），
 没缓存才联网，下载进度靠 HF 的 tqdm 自动上报。
@@ -137,5 +157,5 @@ worker 在转换前调用一次 `model_dir()`：已缓存就秒回（`local_file
 | --- | --- | --- |
 | 右上角“未找到 marker 引擎” | 没装/路径不对 | 引导打开“引擎设置”自动安装 |
 | 转换失败 + `ModelError` | 首次下载模型失败（断网） | 日志里给出仓库名和网络提示 |
-| 失败 + `llama-server binary not found` | 均衡模式缺 llama-server | 提示改用“快速/无 OCR” |
+| 失败 + `llama-server binary not found` | 均衡模式缺 llama-server | 选模式时就拦住并提示；日志里给出路径填法 |
 | 取消后“已取消” | 进程被杀 | 输出目录可能残留半成品，可手动删 |

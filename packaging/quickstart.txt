@@ -18,10 +18,14 @@ PDF2MD —— PDF 转 Markdown / HTML
    “继续准备引擎”，已经下好的部分不会重来。
 4. 识别模型在第一次转换时才下载，进度条会显示“下载模型”。
 
-二、引擎设置（右上角按钮）
+二、引擎设置（右上角按钮，明显的橙色；没准备好引擎时会变红）
 * 引擎目录：默认 %LOCALAPPDATA%\PDF2MD\engine，可以改到别的盘。
 * 继续准备：检测到上次中断时出现。
 * 清空重建：旧引擎（1.x）或导入失败时用，会删掉环境重装。
+* llama-server：只有“均衡/精准”模式才需要，填 llama-server.exe 的路径
+  （填它所在目录也认）。没装也能一直用“快速”/“无 OCR”模式。
+  下载：https://github.com/ggml-org/llama.cpp/releases
+  或者设环境变量 PDF2MD_LLAMA_SERVER=<路径>，再或者把它放进 PATH。
 * 打开日志：%LOCALAPPDATA%\PDF2MD\logs\，每一步的耗时和下载源都记在这里，
   反馈问题时直接发这个文件。
 * 目录不可写：程序会明确提示，换个目录或用便携模式即可。
@@ -33,13 +37,15 @@ PDF2MD —— PDF 转 Markdown / HTML
   快速（推荐 CPU）：Indra ONNX 版面 + 行级 OCR，纯 CPU 也快。
   无 OCR：只取 PDF 文字层，最快，扫描件不适合。
   均衡：表格/公式/中文排版更准，但要 Surya VLM 大模型和 llama-server，慢。
+  选“均衡”之前没配好 llama-server 的话，程序会拦一下并提示去“引擎设置”配。
 * 点“开始转换”。输出是一人一个文件夹：<文件名>.md、<文件名>.html、
   <文件名>_meta.json，外加提取出来的图片。
 
 四、命令行（可选）
   PDF2MD.exe --install-engine            准备引擎（断点续装）
   PDF2MD.exe --install-engine --rebuild  清空引擎目录后重装
-  PDF2MD.exe --engine-check              查看引擎位置
+  PDF2MD.exe --engine-check              查看引擎和 llama-server 位置
+  PDF2MD.exe --llama-check               只看 llama-server（均衡/精准模式用）
   PDF2MD.exe --bootstrap-debug           自举诊断
   PDF2MD.exe --convert "D:\a.pdf" --out D:\out --mode fast --pages 1-5
 

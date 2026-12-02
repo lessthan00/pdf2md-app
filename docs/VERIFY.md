@@ -8,12 +8,15 @@ PyInstaller 6.22.3，NSIS 3（`C:\Program Files (x86)\NSIS`），
 
 ```
 $ .venv-build\Scripts\python.exe -m pytest -q
-.......................................................                  [100%]
-102 passed
+........................................................................ [ 62%]
+............................................                             [100%]
+116 passed in 3.19s
 ```
 
 覆盖：引擎自举（uv 选择/下载解压/平台 wheel 选择、Python 优先用系统/缺了就装、
-venv 与 pip 顺序、官方源失败切镜像、失败时的日志）、GUI 状态恢复、页码范围解析、单位换算、Markdown→HTML（标题/目录/表格/列表/代码/公式/
+venv 与 pip 顺序、官方源失败切镜像、失败时的日志）、GUI 状态恢复、**选模式前的
+依赖检查（均衡要 llama-server、其他模式要引擎）**、llama-server 发现顺序与
+`LLAMA_CPP_BINARY` 注入、页码范围解析、单位换算、Markdown→HTML（标题/目录/表格/列表/代码/公式/
 图片内嵌/转义/硬换行）、设置读写（含损坏文件、便携模式）、引擎发现顺序与
 探测失败、转换子进程协议（成功/worker 报错/崩溃回落/参数透传/取消路径）、
 worker 的 tqdm 解析（计数与字节两种进度、去重、日志透传）。
@@ -63,9 +66,9 @@ real 0m9.6s
 ## 4. 安装包
 
 ```
-安装包：dist\PDF2MD-Setup-2.1.1.exe   (8.9 MB)
-exe 目录：dist\PDF2MD                  (31.4 MB)
-便携包：dist\PDF2MD-2.0.0-portable.zip (12.1 MB)
+安装包：dist\PDF2MD-Setup-2.1.2.exe     (8.9 MB)
+exe 目录：dist\PDF2MD                   (31.6 MB)
+便携包：dist\PDF2MD-2.1.2-portable.zip  (12.2 MB)
 ```
 
 静默安装到工作区目录（避开宿主对用户目录的临时覆盖）：
@@ -101,9 +104,9 @@ NSIS 标准写法（`WriteRegStr HKCU ...\Uninstall\PDF2MD` + `WriteUninstaller`
 
 | 组成 | 体积 |
 | --- | --- |
-| Python 3.12 运行时 + tkinter（PyInstaller onedir） | 31.4 MB 解压后 |
+| Python 3.12 运行时 + tkinter（PyInstaller onedir） | 31.6 MB 解压后 |
 | NSIS LZMA 压缩后的安装包 | **8.9 MB** |
-| 便携 zip | 12.1 MB |
+| 便携 zip | 12.2 MB |
 | marker 引擎（不进包） | 约 514 MB（本机 marker-env） |
 | Indra 模型（不进包，首次转换下载） | 约 110 MB |
 
@@ -240,3 +243,63 @@ repaired ok
 
 这两条说明“元数据在 ≠ 能用”的坑已经堵上了：复用环境前会真 `import marker`，
 坏了会自动补装，而不是把坏环境当成好的。
+
+## 9. 2.1.2：llama-server 配置、选模式门禁、醒目配色
+
+打包后的 exe 实跑：
+
+```
+$ dist\PDF2MD\PDF2MD.exe --llama-check            # 本机没装
+没有找到 llama-server（均衡/精准模式需要它；快速/无 OCR 模式不需要）。
+  装法一：winget install llama.cpp
+  装法二：https://github.com/ggml-org/llama.cpp/releases …
+  然后在“引擎设置”里填 llama-server.exe 的路径，或设环境变量 PDF2MD_LLAMA_SERVER=<路径>
+                                                                  # 退出码 1
+
+$ PDF2MD_LLAMA_SERVER="…\.tmp\fake-llama\llama-server.exe" PDF2MD.exe --llama-check
+llama-server：…\.tmp\fake-llama\llama-server.exe
+均衡/精准模式可用。                                                # 退出码 0
+
+$ PDF2MD_LLAMA_SERVER="…\.tmp\fake-llama"          # 填目录也认
+llama-server：…\.tmp\fake-llama\llama-server.exe
+
+$ dist\PDF2MD\PDF2MD.exe --engine-check
+引擎：marker 2.2.1 · 本程序自动安装的引擎
+解释器：…\AppData\Local\PDF2MD\engine\Scripts\python.exe
+环境目录：…\AppData\Local\PDF2MD\engine
+llama-server：没有（均衡/精准模式不可用，快速/无 OCR 不受影响）
+```
+
+界面自查（源码直接跑，读控件配色和显隐；截图在受限会话里抓不到，所以用控件属性验）：
+
+```
+btn-bg = #ea580c              # “引擎设置”橙色按钮
+btn-no-engine-bg = #dc2626    # 没引擎时变红色 + “⚠ 引擎设置”
+btn-font-bold = {Microsoft YaHei UI} 9 bold
+dialog-geometry = 720x700     # 弹窗顶部有橙色横幅
+hint-when-balanced = grid     # 选均衡且没配 llama-server 才出现
+hint-when-fast = （隐藏）      # 快速模式不打扰
+hint-bg = #fff4e6             # 暖橙底提示条
+```
+
+行为：
+
+- 选“均衡”但没 llama-server：弹窗问要不要去“引擎设置”，然后退回原模式；
+- 选“快速/无 OCR”但没引擎：同样拦一下并退回原模式；
+- 转换时 worker 里还会再提示一次（命令行绕过界面时也看得到）；
+- “引擎设置”新增一行 llama-server：路径输入 + 浏览 + 检测 + 去哪下载；
+  找到后存进设置，并用 `LLAMA_CPP_BINARY` 传给引擎子进程（surya 认这个变量）。
+
+### 本会话仍然验不了的
+
+真实断网/代理拦截、真实磁盘满、杀软对 exe 的拦截、公司域账户的受控文件夹访问、
+桌面快捷方式与卸载的实际点击。这些的代码分支都有单测，端到端需要在目标机器上过一遍。
+
+均衡/精准模式的**真实转换**也没跑：要下 2–3 GB 的 surya GGUF，本会话没有 llama-server
+可用（只验了发现、注入、提示、界面门禁）。
+
+### 测试环境的一个坑（已在 tests/conftest.py 兼容）
+
+这台机器上 `os.mkdir(path, 0o700)` 会建出连自己都读不了的目录（WinError 5），
+而 pytest 的 `tmp_path` 正好用 0o700 建目录。conftest 里按 Windows 文档语义忽略
+mode，不然所有用例都会卡在临时目录上。

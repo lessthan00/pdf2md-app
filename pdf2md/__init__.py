@@ -7,7 +7,7 @@ from pathlib import Path
 
 APP_NAME = "PDF2MD"
 APP_TITLE = "PDF2MD · PDF 转 Markdown / HTML"
-__version__ = "2.1.1"
+__version__ = "2.1.2"
 
 if getattr(sys, "frozen", False):
     APP_ROOT = Path(getattr(sys, "_MEIPASS", Path(sys.executable).parent))

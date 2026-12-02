@@ -15,7 +15,8 @@ marker-pdf（约 500 MB）。模型等第一次转换时才下载。
 
 | 东西 | 在哪 | 多大 |
 | --- | --- | --- |
-| GUI 安装包 | `dist/PDF2MD-Setup-2.1.1.exe` | **8.9 MB** |
+| GUI 安装包 | `dist/PDF2MD-Setup-2.1.2.exe` | **8.9 MB** |
+| 便携包 | `dist/PDF2MD-2.1.2-portable.zip` | 12.2 MB |
 | 安装后占盘 | `%LOCALAPPDATA%\Programs\PDF2MD` | 35 MB |
 | uv（自下载） | `%LOCALAPPDATA%\PDF2MD\bin\uv.exe` | 16 MB |
 | Python 3.12（本机没有才装） | uv 的 python 目录 | 30 MB |
@@ -53,7 +54,7 @@ pdf2md-app/
 ├─ packaging/             launcher.py、图标、版本信息、快速上手
 ├─ installer/pdf2md.nsi   NSIS 安装包脚本
 ├─ scripts/               build.py（打包）、make_icon.py（生成图标）
-├─ tests/                 pytest：102 个用例
+├─ tests/                 pytest：116 个用例
 └─ docs/                  ARCHITECTURE.md、VERIFY.md
 ```
 
@@ -70,6 +71,10 @@ pdf2md-app/
 * **换引擎目录**（磁盘不在 C 盘、或者系统盘快满时用）。目录不可写会给明确提示。
 * **继续准备**：检测到上次装到一半，按钮会变成“继续准备引擎”，已下好的部分不重来。
 * **清空重建**：复用旧引擎前会真的 `import marker` 冒烟；发现 1.x 旧版或导入失败，会提示重建。
+* **配 llama-server**（只有均衡/精准模式需要）：填 `llama-server.exe` 的路径，填它所在目录也认。
+  填完点“检测”，找到就存进设置，并在启动转换时以 `LLAMA_CPP_BINARY` 传给引擎（surya 认这个名字）。
+  也可以设环境变量 `PDF2MD_LLAMA_SERVER`，或者把它放进 `PATH`。
+  没配时选“均衡/精准”会直接弹提示并退回原模式，不会等转换跑一半才失败。
 * **打开日志**：安装/转换的每一步（含耗时、用了哪个下载源）都写在
   `%LOCALAPPDATA%\PDF2MD\logs\` 里，反馈问题时直接发这个文件。
 
@@ -78,7 +83,8 @@ pdf2md-app/
 ```bat
 PDF2MD.exe --install-engine          :: 准备引擎（断点续装；失败会清理半成品）
 PDF2MD.exe --install-engine --rebuild :: 清空引擎目录后重装
-PDF2MD.exe --engine-check            :: 看看引擎在哪
+PDF2MD.exe --engine-check            :: 看看引擎和 llama-server 在哪
+PDF2MD.exe --llama-check             :: 只看 llama-server（均衡/精准模式用）
 PDF2MD.exe --bootstrap-debug         :: 自举诊断（uv/Python 查找、目录可写性）
 PDF2MD.exe --convert "D:\a.pdf" "D:\b.pdf" --out D:\out --mode fast --pages 1-5
 ```
@@ -93,7 +99,9 @@ PDF2MD.exe --convert "D:\a.pdf" "D:\b.pdf" --out D:\out --mode fast --pages 1-5
 | 无 OCR | 只用 PDF 文字层 | 电子版、追求速度 | 扫描件没有字 |
 | 均衡 / 精准 | Surya VLM（llama-server） | 表格、公式、复杂中文排版 | 要装 llama-server、下 2–3 GB 模型 |
 
-均衡/精准模式依赖外部 `llama-server`，没有时程序会在日志里提示并建议改用快速模式。
+均衡/精准模式依赖外部 `llama-server`，没找到时程序会在日志里提示，选模式时也会
+直接拦住并建议改用快速模式；“引擎设置”里可以填它的路径（填目录也行）。
+命令行 `--llama-check` 只看这一项。
 
 ## 自己构建
 
@@ -102,7 +110,7 @@ uv venv .venv-build --python 3.12
 uv pip install --python .venv-build/Scripts/python.exe pyinstaller pytest
 python scripts/make_icon.py                 # 生成 pdf2md.ico
 python scripts/build.py                     # onedir exe + NSIS 安装包
-python -m pytest -q                         # 73 passed
+python -m pytest -q                         # 116 passed
 ```
 
 默认打 **onedir**：onefile 每次启动都要把十几 MB 解压到 `%TEMP%`，在受限环境里
@@ -118,7 +126,8 @@ onedir 装进安装目录后启动更快，NSIS 用 LZMA 压一下体积和单�
 
 ## 已知限制
 
-* 均衡/精准模式没打包 llama-server，需要自己装；默认的快速模式不依赖它。
+* 均衡/精准模式没打包 llama-server，需要自己装（填进“引擎设置”或放进 `PATH`）；
+  默认的快速模式不依赖它。
 * HTML 里的公式用 MathJax CDN 渲染，离线时降级显示 TeX 原文。
 * 界面是中文，只测过 Windows 10/11 x64。
 * 拖放用 Win32 `WM_DROPFILES`，失败会自动禁用，不影响“添加 PDF”按钮。

@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Callable, Iterable
 
 from . import APP_ROOT
-from .settings import data_dir
+from .settings import data_dir, load_settings
 
 EventCallback = Callable[[dict], None]
 LogCallback = Callable[[str], None]
@@ -31,13 +31,90 @@ LogCallback = Callable[[str], None]
 PYTHON_ENV_FLAGS = {"PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
 CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 
+#: surya 用这个环境变量定位 llama-server（见 surya/settings.py 的 LLAMA_CPP_BINARY）。
+LLAMA_ENV_VAR = "LLAMA_CPP_BINARY"
+#: 本程序自己认的两个指向 llama-server 的环境变量（优先级高于 PATH）。
+LLAMA_ENV_HINTS = ("PDF2MD_LLAMA_SERVER", LLAMA_ENV_VAR)
+LLAMA_BINARIES = ("llama-server.exe", "llama-server")
+#: 这些模式走 Surya VLM，需要 llama-server。
+VLM_MODES = frozenset({"balanced", "vllm", "surya", "accurate"})
+
 
 def _no_window() -> dict:
     return {"creationflags": CREATE_NO_WINDOW} if os.name == "nt" else {}
 
 
-def engine_env() -> dict:
-    """给引擎子进程的环境：UTF-8、不抢线程、不打乱用户缓存位置。"""
+def mode_needs_llama(mode: str) -> bool:
+    """这个转换模式要不要 llama-server（均衡/精准要，快速/无 OCR 不要）。"""
+    return (mode or "").lower() in VLM_MODES
+
+
+def _pick_llama(raw: str | Path | None) -> Path | None:
+    """把用户填的路径/目录解析成 llama-server 可执行文件；解析不了返回 None。"""
+    if not raw:
+        return None
+    candidate = Path(raw).expanduser()
+    if candidate.is_dir():
+        for name in LLAMA_BINARIES:
+            if (candidate / name).is_file():
+                return candidate / name
+        return None
+    return candidate if candidate.is_file() else None
+
+
+def resolve_llama_path(raw: str | Path) -> Path | None:
+    """只校验用户填的这一条，不回落环境变量/PATH（界面“检测”用）。"""
+    return _pick_llama(raw)
+
+
+def find_llama_server(configured: str | Path | None = None) -> Path | None:
+    """找 llama-server 可执行文件；找不到返回 None。
+
+    只有均衡/精准模式才用得到。顺序和引擎解释器那套保持一致：
+    设置里的路径 → 环境变量 → PATH → 本程序数据目录 → llama.cpp 常见构建目录。
+    传目录也认：会去里面找 llama-server.exe。
+    """
+    for raw in (
+        configured,
+        *(os.environ.get(name) for name in LLAMA_ENV_HINTS),
+    ):
+        found = _pick_llama(raw)
+        if found:
+            return found
+    for name in LLAMA_BINARIES:
+        which = shutil.which(name)
+        if which:
+            return Path(which)
+    for candidate in (
+        data_dir() / "bin" / "llama-server.exe",
+        Path.home() / "llama.cpp" / "build" / "bin" / "llama-server.exe",
+        Path.home() / "llama.cpp" / "llama-server.exe",
+        Path.home() / ".cache" / "llama.cpp" / "llama-server.exe",
+    ):
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def configured_llama_server(settings: dict | None = None) -> Path | None:
+    """按当前设置和环境找 llama-server（给界面和引擎子进程共用）。"""
+    configured = ""
+    if settings is None:
+        try:
+            configured = load_settings().get("llama_server", "")
+        except Exception:  # noqa: BLE001 - 设置读坏了不能拦住转换
+            configured = ""
+    else:
+        configured = settings.get("llama_server", "") or ""
+    return find_llama_server(configured)
+
+
+def engine_env(llama_server: str | Path | None = None) -> dict:
+    """给引擎子进程的环境：UTF-8、不抢线程、不打乱用户缓存位置。
+
+    找到 llama-server 时顺手写进 ``LLAMA_CPP_BINARY``（surya 认这个），
+    这样均衡/精准模式不用用户自己去设环境变量。
+    """
     env = dict(os.environ)
     env.update(PYTHON_ENV_FLAGS)
     env["TOKENIZERS_PARALLELISM"] = "false"
@@ -45,6 +122,9 @@ def engine_env() -> dict:
     env["GLOG_minloglevel"] = "2"
     env.pop("PYTHONHOME", None)
     env.pop("PYTHONPATH", None)
+    binary = find_llama_server(llama_server) if llama_server else configured_llama_server()
+    if binary:
+        env[LLAMA_ENV_VAR] = str(binary)
     return env
 
 
@@ -238,6 +318,7 @@ class ConversionJob:
         pages: list[int] | None = None,
         no_images: bool = False,
         keep_headers_footers: bool = False,
+        llama_server: str | Path | None = None,
         on_event: EventCallback | None = None,
         on_log: LogCallback | None = None,
     ) -> None:
@@ -247,6 +328,7 @@ class ConversionJob:
         self.out_dir = self.out_root / self.source.stem
         self.mode = mode
         self.pages = list(pages or [])
+        self.llama_server = llama_server
         self.no_images = no_images
         self.keep_headers_footers = keep_headers_footers
         self.on_event = on_event
@@ -285,7 +367,7 @@ class ConversionJob:
 
             proc = subprocess.Popen(
                 args, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                stdin=subprocess.DEVNULL, env=engine_env(),
+                stdin=subprocess.DEVNULL, env=engine_env(self.llama_server),
                 cwd=str(worker.parent), **_no_window(),
             )
         except OSError as exc:

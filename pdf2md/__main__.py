@@ -47,18 +47,39 @@ def _install_engine(target: str | None, fresh: bool = False) -> int:
     return 1
 
 
+def _llama_check(configured: str | None = None) -> int:
+    """只看 llama-server（均衡/精准模式用），不碰引擎。"""
+    from .engine import find_llama_server
+
+    found = find_llama_server(configured)
+    if found:
+        print(f"llama-server：{found}")
+        print("均衡/精准模式可用。")
+        return 0
+    print("没有找到 llama-server（均衡/精准模式需要它；快速/无 OCR 模式不需要）。")
+    print("  装法一：winget install llama.cpp")
+    print("  装法二：https://github.com/ggml-org/llama.cpp/releases 下载解压，")
+    print("          然后在“引擎设置”里填 llama-server.exe 的路径，或设环境变量")
+    print("          PDF2MD_LLAMA_SERVER=<路径>")
+    return 1
+
+
 def _engine_check(engine_python: str | None) -> int:
-    from .engine import discover_engine
+    from .engine import discover_engine, find_llama_server
 
     engine = discover_engine(engine_python)
+    llama = find_llama_server()
     if engine is None:
         print("没有找到可用的 marker 引擎。")
         print("可以在这台机器上装一个：uv venv \"%USERPROFILE%\\marker-env\" --python 3.12")
         print("  uv pip install --python \"%USERPROFILE%\\marker-env\\Scripts\\python.exe\" marker-pdf")
+        if llama:
+            print(f"llama-server：{llama}（已找到，但引擎还没有）")
         return 1
     print(f"引擎：{engine.label}")
     print(f"解释器：{engine.python}")
     print(f"环境目录：{engine.marker_home}")
+    print(f"llama-server：{llama if llama else '没有（均衡/精准模式不可用，快速/无 OCR 不受影响）'}")
     return 0
 
 
@@ -138,6 +159,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--version", action="version", version=f"{APP_NAME} {__version__}")
     parser.add_argument("--selftest", action="store_true", help="建好界面立刻退出，用于打包自检")
     parser.add_argument("--engine-check", action="store_true", help="探测 marker 引擎")
+    parser.add_argument("--llama-check", action="store_true",
+                        help="探测 llama-server（均衡/精准模式才需要）")
     parser.add_argument("--install-engine", action="store_true",
                         help="准备转换引擎：自动装 uv / Python / marker-pdf（联网）")
     parser.add_argument("--engine-dir", metavar="DIR", help="--install-engine 的安装目录")
@@ -164,6 +187,8 @@ def main(argv: list[str] | None = None) -> int:
         return _install_engine(args.engine_dir, fresh=args.rebuild)
     if args.engine_check:
         return _engine_check(args.engine)
+    if args.llama_check:
+        return _llama_check()
     if args.convert:
         return _convert(args.convert, args.out, args.mode, args.pages, args.engine, args.no_images)
 

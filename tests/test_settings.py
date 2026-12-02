@@ -23,6 +23,14 @@ def test_defaults(local_appdata):
     assert loaded["mode"] == "fast"
     assert loaded["formats"] == ["md", "html"]
     assert loaded["engine_python"] == ""
+    assert loaded["llama_server"] == ""
+
+
+def test_llama_server_roundtrip(local_appdata):
+    values = settings_module.load_settings()
+    values["llama_server"] = r"C:\\tools\\llama.cpp\\llama-server.exe"
+    assert settings_module.save_settings(values)
+    assert settings_module.load_settings()["llama_server"] == values["llama_server"]
 
 
 def test_roundtrip(local_appdata):

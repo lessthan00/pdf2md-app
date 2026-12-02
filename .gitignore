@@ -20,3 +20,9 @@ out/
 
 # 测试临时
 .tmp/
+# pytest 的临时目录（受限环境下建出来的目录可能删不掉，别进版本库）
+pytest-of-*/
+pytest-basetmp*/
+.pytest-tmp/
+pytest-tmp-probe/
+bt*/

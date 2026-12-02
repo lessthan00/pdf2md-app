@@ -28,6 +28,8 @@ DEFAULTS: dict = {
     "overwrite": "rename",
     "engine_python": "",
     "engine_dir": "",
+    # 均衡/精准模式用的 llama-server（可选；快速/无 OCR 模式不需要）
+    "llama_server": "",
     "last_dir": "",
     "window": "1040x740",
 }

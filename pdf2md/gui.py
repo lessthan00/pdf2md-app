@@ -8,12 +8,14 @@ import os
 import queue
 import threading
 import tkinter as tk
+import webbrowser
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
 from . import APP_NAME, APP_TITLE, __version__
-from .engine import (ConversionJob, Engine, discover_engine, install_engine, probe_engine,
-                     smoke_engine, uv_path)
+from .engine import (ConversionJob, Engine, discover_engine, find_llama_server,
+                     install_engine, mode_needs_llama, probe_engine,
+                     resolve_llama_path, smoke_engine, uv_path)
 from .md2html import render_html
 from . import runlog
 from .settings import data_dir, engine_dir, load_settings, log_dir, log_file, save_settings
@@ -29,6 +31,15 @@ PRIMARY_HOVER = "#255ee0"
 GOOD = "#0f9d58"
 BAD = "#d93025"
 WARN = "#b26a00"
+
+# 引擎设置要一眼看见：橙色按钮 + 红色告警；llama-server 的提示用暖橙底色。
+VIVID = "#ea580c"
+VIVID_HOVER = "#c2410c"
+DANGER = "#dc2626"
+DANGER_HOVER = "#b91c1c"
+LLAMA_BG = "#fff4e6"
+LLAMA_FG = "#b45309"
+LLAMA_URL = "https://github.com/ggml-org/llama.cpp/releases"
 
 MODE_CHOICES = [
     ("快速（CPU 推荐）", "fast"),
@@ -144,6 +155,7 @@ class PDF2MDApp:
         self.files: list[Path] = []
         self.outputs: dict[int, list[Path]] = {}
         self.engine: Engine | None = None
+        self.llama_server: Path | None = None
         self.engine_checking = False
         self.queue: queue.Queue = queue.Queue()
         self.worker: threading.Thread | None = None
@@ -240,7 +252,13 @@ class PDF2MDApp:
         self.engine_label = tk.Label(header, text="正在检测引擎…", bg=BG, fg=MUTED,
                                      font=("Microsoft YaHei UI", 9))
         self.engine_label.pack(side="right")
-        ttk.Button(header, text="引擎设置", command=self._open_engine_dialog).pack(side="right", padx=8)
+        self.engine_btn = tk.Button(
+            header, text="⚙ 引擎设置", command=self._open_engine_dialog,
+            bg=VIVID, fg="white", activebackground=VIVID_HOVER, activeforeground="white",
+            relief="flat", bd=0, cursor="hand2", font=("Microsoft YaHei UI", 9, "bold"),
+            padx=14, pady=6, highlightthickness=0,
+        )
+        self.engine_btn.pack(side="right", padx=8)
 
         # 选项卡
         options = self._card(page)
@@ -278,6 +296,7 @@ class PDF2MDApp:
         self.mode_combo = ttk.Combobox(mode_row, state="readonly", width=30,
                                        values=[label for label, _ in MODE_CHOICES])
         self.mode_combo.pack(side="left")
+        self.mode_combo.bind("<<ComboboxSelected>>", self._on_mode_selected)
         ttk.Label(mode_row, text="页码范围", style="Section.TLabel").pack(side="left", padx=(18, 8))
         self.pages_entry = ttk.Entry(mode_row, width=18)
         self.pages_entry.pack(side="left")
@@ -295,6 +314,15 @@ class PDF2MDApp:
                                             values=["自动改名", "覆盖", "跳过"])
         self.overwrite_combo.current(0)
         self.overwrite_combo.pack(side="left", padx=(8, 0))
+
+        # 均衡/精准模式的 llama-server 提示（平时藏着，选中需要它的模式且没配置时出现）
+        self.llama_hint = tk.Label(
+            options, text="", bg=LLAMA_BG, fg=LLAMA_FG, anchor="w",
+            padx=10, pady=7, font=("Microsoft YaHei UI", 8),
+            justify="left", wraplength=900,
+        )
+        self.llama_hint.grid(row=4, column=0, columnspan=2, sticky="ew", padx=16, pady=(0, 10))
+        self.llama_hint.grid_remove()
 
         # 文件卡
         files_card = self._card(page)
@@ -410,7 +438,12 @@ class PDF2MDApp:
             )
         except Exception:  # noqa: BLE001
             engine = None
+        try:
+            llama = find_llama_server(self.settings.get("llama_server", ""))
+        except Exception:  # noqa: BLE001
+            llama = None
         self.queue.put(("engine", engine))
+        self.queue.put(("llama", llama))
 
     def _apply_engine(self, engine: Engine | None) -> None:
         self.engine_checking = False
@@ -424,6 +457,79 @@ class PDF2MDApp:
         else:
             self.engine_dot.configure(fg=BAD)
             self.engine_label.configure(text="还没准备转换引擎 · 点“引擎设置”", fg=BAD)
+        self._refresh_engine_btn()
+        self._refresh_llama_hint()
+        self._refresh_start()
+
+    def _refresh_engine_btn(self) -> None:
+        """引擎没准备好时把“引擎设置”按钮变成红色告警，省得用户找不到。"""
+        try:
+            if self.engine is None:
+                self.engine_btn.configure(text="⚠ 引擎设置", bg=DANGER,
+                                          activebackground=DANGER_HOVER)
+            else:
+                self.engine_btn.configure(text="⚙ 引擎设置", bg=VIVID,
+                                          activebackground=VIVID_HOVER)
+        except tk.TclError:
+            pass
+
+    def _refresh_llama_hint(self) -> None:
+        mode = MODE_CHOICES[self.mode_combo.current()][1]
+        try:
+            if mode_needs_llama(mode) and self.llama_server is None:
+                self.llama_hint.configure(
+                    text=("⚠ 均衡/精准模式需要 llama-server：当前没找到。"
+                          "请先到“引擎设置”里配置 llama-server.exe（约 2–3 GB 模型按需下载），"
+                          "或者改用“快速”/“无 OCR”模式。"))
+                self.llama_hint.grid()
+            else:
+                self.llama_hint.grid_remove()
+        except tk.TclError:
+            pass
+
+    def _apply_llama(self, llama: Path | None) -> None:
+        self.llama_server = llama
+        self._refresh_llama_hint()
+        self._refresh_start()
+
+    def _revert_mode(self) -> None:
+        values = [value for _, value in MODE_CHOICES]
+        mode = self.settings.get("mode", "fast")
+        self.mode_combo.current(values.index(mode) if mode in values else 0)
+
+    def _on_mode_selected(self, _event=None) -> None:
+        """选模式前先检查依赖：均衡/精准要 llama-server，其他模式要引擎。"""
+        mode = MODE_CHOICES[self.mode_combo.current()][1]
+        if mode_needs_llama(mode):
+            if self.llama_server is None:
+                self.llama_server = find_llama_server(self.settings.get("llama_server", ""))
+            if self.llama_server is None:
+                if messagebox.askyesno(
+                        APP_NAME,
+                        "“均衡/精准”模式需要 llama-server，当前没有找到。\n\n"
+                        "到“引擎设置”里填 llama-server.exe 的路径（或装好后放进 PATH）。"
+                        "不想装的话可以继续用“快速”模式。\n\n现在打开“引擎设置”吗？"):
+                    self._open_engine_dialog()
+                self._revert_mode()
+                return
+        elif self.engine is None and not self.engine_checking:
+            if messagebox.askyesno(
+                    APP_NAME,
+                    "还没有准备转换引擎。\n\n"
+                    "先在“引擎设置”里准备引擎（首次约 600 MB），否则转换跑不起来。"
+                    "\n\n现在打开“引擎设置”吗？"):
+                self._open_engine_dialog()
+            self._revert_mode()
+            return
+        self.settings["mode"] = mode
+        self._refresh_llama_hint()
+        self._refresh_start()
+
+    def _after_engine_dialog(self) -> None:
+        """引擎设置关掉后刷新按钮/提示（用户可能刚配好 llama-server）。"""
+        self.llama_server = find_llama_server(self.settings.get("llama_server", ""))
+        self._refresh_engine_btn()
+        self._refresh_llama_hint()
         self._refresh_start()
 
     def _smoke_engine(self, engine: Engine) -> None:
@@ -547,6 +653,7 @@ class PDF2MDApp:
         overwrite = self.settings.get("overwrite", "rename")
         self.overwrite_combo.current({"rename": 0, "overwrite": 1, "skip": 2}.get(overwrite, 0))
         self._refresh_count()
+        self._refresh_llama_hint()
 
     def _save_state(self) -> None:
         self.settings.update(
@@ -565,7 +672,9 @@ class PDF2MDApp:
 
     # ------------------------------------------------------------- 转换
     def _refresh_start(self) -> None:
-        ready = bool(self.files) and self.engine is not None and not (
+        mode = MODE_CHOICES[self.mode_combo.current()][1]
+        needs_llama_ok = not mode_needs_llama(mode) or self.llama_server is not None
+        ready = bool(self.files) and self.engine is not None and needs_llama_ok and not (
             self.worker and self.worker.is_alive())
         self.start_btn.configure(state="normal" if ready else "disabled")
 
@@ -582,6 +691,15 @@ class PDF2MDApp:
                 dialog.auto_start()
             return
         if not self.files:
+            return
+        mode = MODE_CHOICES[self.mode_combo.current()][1]
+        if mode_needs_llama(mode) and self.llama_server is None:
+            if messagebox.askyesno(
+                    APP_NAME,
+                    "“均衡/精准”模式需要 llama-server，当前没有找到。\n\n"
+                    "可以到“引擎设置”里配置，或者改用“快速”/“无 OCR”模式。\n\n"
+                    "现在打开“引擎设置”吗？"):
+                self._open_engine_dialog()
             return
         formats = [v for v, on in (("md", self.fmt_md.get()), ("html", self.fmt_html.get())) if on]
         if not formats:
@@ -658,6 +776,7 @@ class PDF2MDApp:
                 mode=options["mode"], pages=options["pages"],
                 no_images=options["no_images"],
                 keep_headers_footers=options.get("keep_headers", False),
+                llama_server=self.llama_server,
                 on_event=on_event, on_log=on_log,
             )
             self.current_job = job
@@ -731,6 +850,8 @@ class PDF2MDApp:
         kind = item[0]
         if kind == "engine":
             self._apply_engine(item[1])
+        elif kind == "llama":
+            self._apply_llama(item[1])
         elif kind == "row":
             _, index, status, elapsed, out = item
             if self.table.exists(str(index)):
@@ -743,14 +864,6 @@ class PDF2MDApp:
                 self.progress.stop()
                 self.progress.configure(mode="determinate", maximum=total, value=n)
                 self.status_label.configure(text=f"{desc} {n}/{total}")
-        elif kind == "engine_smoke":
-            _, ok, note = item
-            self._log_append(f"引擎自检：{note}")
-            if ok and "偏旧" in note:
-                self.engine_label.configure(text=f"引擎：{self.engine.label if self.engine else ''}（偏旧）",
-                                            fg=WARN)
-            elif not ok:
-                self.engine_label.configure(text="引擎不可用，建议重建", fg=BAD)
         elif kind == "engine_smoke":
             _, ok, note = item
             self._log_append(f"引擎自检：{note}")
@@ -883,13 +996,21 @@ class EngineDialog:
         self.top = tk.Toplevel(parent)
         self.top.title("引擎设置")
         self.top.configure(bg=CARD)
-        self.top.geometry("720x600")
+        self.top.geometry("720x700")
         self.top.transient(parent)
         self.top.grab_set()
         self.top.resizable(False, False)
         self._installing = False
 
-        wrap = tk.Frame(self.top, bg=CARD, padx=20, pady=16)
+        banner = tk.Frame(self.top, bg=VIVID, padx=20, pady=12)
+        banner.pack(fill="x")
+        tk.Label(banner, text="⚙ 引擎设置", bg=VIVID, fg="white", anchor="w",
+                 font=("Microsoft YaHei UI", 12, "bold")).pack(fill="x")
+        tk.Label(banner, text="先准备转换引擎；均衡/精准模式还要单独配置 llama-server。",
+                 bg=VIVID, fg="#ffe8d5", anchor="w",
+                 font=("Microsoft YaHei UI", 8)).pack(fill="x", pady=(2, 0))
+
+        wrap = tk.Frame(self.top, bg=CARD, padx=20, pady=14)
         wrap.pack(fill="both", expand=True)
 
         tk.Label(wrap, text="转换引擎不随安装包分发，用的时候再准备。",
@@ -914,6 +1035,25 @@ class EngineDialog:
         self.entry.insert(0, app.settings.get("engine_python", ""))
         ttk.Button(row, text="浏览…", width=7, command=self._browse).pack(side="left", padx=(8, 0))
         ttk.Button(row, text="检测", command=self._probe).pack(side="left", padx=(6, 0))
+
+        # llama-server（均衡/精准模式才需要）
+        tk.Label(wrap, text="llama-server（只有均衡/精准模式才用；快速/无 OCR 留空即可）",
+                 bg=CARD, fg=LLAMA_FG, font=("Microsoft YaHei UI", 8, "bold"),
+                 anchor="w").pack(fill="x", pady=(2, 0))
+        llama_row = tk.Frame(wrap, bg=CARD)
+        llama_row.pack(fill="x", pady=(2, 2))
+        self.llama_entry = ttk.Entry(llama_row)
+        self.llama_entry.pack(side="left", fill="x", expand=True)
+        self.llama_entry.insert(0, app.settings.get("llama_server", ""))
+        ttk.Button(llama_row, text="浏览…", width=7,
+                   command=self._browse_llama).pack(side="left", padx=(8, 0))
+        ttk.Button(llama_row, text="检测", command=self._probe_llama).pack(side="left", padx=(6, 0))
+        ttk.Button(llama_row, text="去哪下载？", command=self._open_llama_page).pack(side="left", padx=(6, 0))
+        self.llama_status = tk.Label(wrap, text="", bg=CARD, fg=MUTED, anchor="w",
+                                     font=("Microsoft YaHei UI", 8), wraplength=660,
+                                     justify="left")
+        self.llama_status.pack(fill="x", pady=(0, 8))
+        self._refresh_llama_status()
 
         # 引擎目录
         tk.Label(wrap, text="引擎目录（放 venv，约 0.5 GB）", bg=CARD, fg=MUTED,
@@ -1070,6 +1210,54 @@ class EngineDialog:
         else:
             self.status.configure(text="不可用：这个解释器里没有 marker，或启动失败", fg=BAD)
 
+    # ------------------------------------------------------------ llama-server
+    def _refresh_llama_status(self) -> None:
+        raw = self.llama_entry.get().strip()
+        found = resolve_llama_path(raw) if raw else find_llama_server()
+        if found:
+            self.llama_status.configure(text=f"已找到：{found}", fg=GOOD)
+        else:
+            self.llama_status.configure(
+                text=("未找到。均衡/精准模式会失败，只差这个的话可以先用“快速”模式。"
+                      "下载：https://github.com/ggml-org/llama.cpp/releases"
+                      "（解压后填 llama-server.exe 路径，填它所在目录也认）"),
+                fg=LLAMA_FG)
+
+    def _browse_llama(self) -> None:
+        path = filedialog.askopenfilename(
+            title="选择 llama-server.exe",
+            filetypes=[("llama-server", "llama-server.exe"), ("所有文件", "*.*")])
+        if path:
+            self.llama_entry.delete(0, "end")
+            self.llama_entry.insert(0, path)
+            self._save_llama(path)
+
+    def _probe_llama(self) -> None:
+        raw = self.llama_entry.get().strip()
+        found = resolve_llama_path(raw) if raw else find_llama_server()
+        self._refresh_llama_status()
+        if found:
+            if not raw:
+                # 没手填，是环境变量/PATH 找到的；把它记下来，下次打开界面更直观
+                self.llama_entry.delete(0, "end")
+                self.llama_entry.insert(0, str(found))
+            self._save_llama(str(found))
+            self._log(f"llama-server 可用：{found}")
+        else:
+            self._log("没有找到 llama-server（快速/无 OCR 模式不受影响）")
+
+    def _save_llama(self, value: str) -> None:
+        self.app.settings["llama_server"] = value
+        save_settings(self.app.settings)
+        self._refresh_llama_status()
+
+    def _open_llama_page(self) -> None:
+        try:
+            webbrowser.open(LLAMA_URL)
+        except Exception:  # noqa: BLE001 - 打不开浏览器就退化成提示
+            messagebox.showinfo(APP_NAME, LLAMA_URL)
+
+
     def _start(self, fresh: bool) -> None:
         if self._installing:
             return
@@ -1128,8 +1316,13 @@ class EngineDialog:
                 APP_NAME, "引擎还在准备中，现在关闭会中断下载（下次可以接着装）。确定关闭？"):
             return
         self.app.settings["engine_dir"] = str(self._target())
+        self.app.settings["llama_server"] = self.llama_entry.get().strip()
         save_settings(self.app.settings)
-        self.top.destroy()
+        self.app.llama_server = find_llama_server(self.app.settings["llama_server"])
+        try:
+            self.top.destroy()
+        finally:
+            self.app._after_engine_dialog()
 
     def auto_start(self) -> None:
         self.top.after(300, self._auto_install)

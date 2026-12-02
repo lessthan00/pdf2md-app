@@ -262,10 +262,20 @@ def convert(source: Path, out_dir: Path, args: argparse.Namespace) -> int:
 
     load_indra = mode not in ("vllm", "surya", "accurate")
     no_server = mode in ("no_ocr", "fast", "indra")
-    if mode in ("balanced", "vllm"):
-        if not _find_llama_server():
+    external_server = os.environ.get("SURYA_INFERENCE_URL", "").strip()
+    if mode in ("balanced", "vllm", "surya", "accurate"):
+        llama = _find_llama_server()
+        if llama:
+            # surya 在 import 时就固化 LLAMA_CPP_BINARY，必须赶在 import marker 之前写。
+            os.environ.setdefault("LLAMA_CPP_BINARY", llama)
+            log_line(f"llama-server：{llama}")
+        elif external_server:
+            log_line(f"使用外部推理服务：{external_server}")
+        else:
             log_line("提示：精准/均衡模式需要 llama-server，当前环境没找到；"
                      "如果转换失败，改用“快速”或“无 OCR”模式。")
+            log_line("  配法：在本程序“引擎设置”里填 llama-server.exe 的路径（会写进 LLAMA_CPP_BINARY），")
+            log_line("  或把它放进 PATH。下载：https://github.com/ggml-org/llama.cpp/releases")
 
     _ensure_models()
 
@@ -339,9 +349,22 @@ def convert(source: Path, out_dir: Path, args: argparse.Namespace) -> int:
 
 
 def _find_llama_server() -> str | None:
+    """定位 llama-server：环境变量 → PATH → 本机常见位置。
+
+    GUI 会把自己找到的路径写进 LLAMA_CPP_BINARY 传进来，所以这里先看环境变量；
+    用户直接跑 worker 时也能用 PDF2MD_LLAMA_SERVER 指定。
+    """
     import shutil
 
-    return shutil.which("llama-server")
+    for name in ("PDF2MD_LLAMA_SERVER", "LLAMA_CPP_BINARY"):
+        value = os.environ.get(name)
+        if value and Path(value).expanduser().is_file():
+            return str(Path(value).expanduser())
+    for name in ("llama-server", "llama-server.exe"):
+        found = shutil.which(name)
+        if found:
+            return found
+    return None
 
 
 def check_engine() -> int:

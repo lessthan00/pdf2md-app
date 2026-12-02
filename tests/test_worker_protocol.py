@@ -120,3 +120,12 @@ def test_worker_check_mode_runs_without_marker(worker, capsys):
     else:
         assert code == 2
         assert payloads[-1]["event"] == "error"
+
+
+def test_find_llama_server_honors_env(worker, tmp_path, monkeypatch):
+    """GUI 会把找到的路径通过环境变量传进来，worker 必须认。"""
+    exe = tmp_path / "llama-server.exe"
+    exe.write_bytes(b"MZ")
+    monkeypatch.setenv("PDF2MD_LLAMA_SERVER", str(exe))
+    monkeypatch.delenv("LLAMA_CPP_BINARY", raising=False)
+    assert worker._find_llama_server() == str(exe)
