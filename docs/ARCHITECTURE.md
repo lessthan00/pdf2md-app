@@ -123,6 +123,37 @@ worker 也自己再查一遍（直接跑 worker 时可用）；`--llama-check` �
 “需要 llama-server，失败就改用快速/无 OCR”。装了外部推理服务的话，设
 `SURYA_INFERENCE_URL` 可以不装 llama-server（worker 会跳过二进制检查）。
 
+### 一键安装（`pdf2md/llama.py`）
+
+用户不该自己去 GitHub 找 zip。界面上的“⬇ 一键安装 llama-server”和
+`--install-llama` 走同一条链：
+
+```
+GitHub API 查 release（llama.cpp 的二进制在 nightly prerelease 里，
+        latest 那个 v1.1.0 没有资产）
+  → 取第一个 llama-*-bin-win-cpu-x64.zip（不挑显卡，哪台机器都能跑）
+  → 下载（镜像前缀回退：官方 → ghfast.top → gh-proxy.com，
+          哪个来源查到的 API 就优先用哪个下；90 秒内不到 1/4 判“太慢”换源，
+          读超时 30 秒，整次下载 300 秒硬超时）
+  → 解压到 <数据目录>/llama-staging-<pid>，只取 .exe/.dll
+        （zip 是扁平结构，llama-server.exe 只是个壳，必须连同目录的
+         llama-*-impl.dll / ggml*.dll / mtmd.dll 一起解）
+  → 试跑 llama-server --version（本机 0.3 秒，stderr 里带 version:）
+  → 成功：移到 data/bin，写 .llama-version；失败：清掉 staging 换下一个来源
+```
+
+几个坑都在代码里处理了：
+
+* **DNS/握手卡死**不受 socket timeout 管，所以每次网络调用再套一层线程 join 硬超时；
+* **断流**（`IncompleteRead`）很常见，按“这个来源不行”换下一个；
+* **CCF/受控文件夹**下 `tempfile.mkdtemp` 的 0o700 会建出自己都写不进的目录，
+  staging 改成普通 `mkdir`；
+* 下载到的 exe 必须真的能跑（`--version` 成功）才落盘，避免把被网关替换的
+  文件当成功。
+
+装完路径直接写进设置；`find_llama_server` 本来就会找 `data/bin`，所以下次启动
+不用再配。
+
 ## 模型
 
 | 模式 | 需要的模型 | 加载方式 |
@@ -150,6 +181,7 @@ worker 在转换前调用一次 `model_dir()`：已缓存就秒回（`local_file
 | Markdown 渲染 | 自研子集 | 少一个依赖、少几 MB，marker 输出用到的语法就那些 |
 | 引擎安装位置 | 数据目录（非 Program Files） | 不需要管理员权限，卸载不误删用户模型 |
 | 模型缓存位置 | Hugging Face 默认缓存 | 多工具共享，不重复下载 |
+| 后台任务回界面 | 队列 + 主线程轮询（`EngineDialog._poll`） | tkinter 非线程安全，工作线程里调 `after()` 会偶发 `main thread is not in main loop` |
 
 ## 失败模式与表现
 
@@ -158,4 +190,5 @@ worker 在转换前调用一次 `model_dir()`：已缓存就秒回（`local_file
 | 右上角“未找到 marker 引擎” | 没装/路径不对 | 引导打开“引擎设置”自动安装 |
 | 转换失败 + `ModelError` | 首次下载模型失败（断网） | 日志里给出仓库名和网络提示 |
 | 失败 + `llama-server binary not found` | 均衡模式缺 llama-server | 选模式时就拦住并提示；日志里给出路径填法 |
+| llama-server 下载断流/太慢 | 公司网络拦 GitHub | 自动换镜像；仍失败则日志说明原因，快速模式不受影响 |
 | 取消后“已取消” | 进程被杀 | 输出目录可能残留半成品，可手动删 |

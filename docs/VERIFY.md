@@ -8,9 +8,9 @@ PyInstaller 6.22.3，NSIS 3（`C:\Program Files (x86)\NSIS`），
 
 ```
 $ .venv-build\Scripts\python.exe -m pytest -q
-........................................................................ [ 62%]
-............................................                             [100%]
-116 passed in 3.19s
+........................................................................ [ 54%]
+...........................................................              [100%]
+132 passed in 5.43s
 ```
 
 覆盖：引擎自举（uv 选择/下载解压/平台 wheel 选择、Python 优先用系统/缺了就装、
@@ -66,9 +66,9 @@ real 0m9.6s
 ## 4. 安装包
 
 ```
-安装包：dist\PDF2MD-Setup-2.1.2.exe     (8.9 MB)
+安装包：dist\PDF2MD-Setup-2.1.3.exe     (9.0 MB)
 exe 目录：dist\PDF2MD                   (31.6 MB)
-便携包：dist\PDF2MD-2.1.2-portable.zip  (12.2 MB)
+便携包：dist\PDF2MD-2.1.3-portable.zip  (12.2 MB)
 ```
 
 静默安装到工作区目录（避开宿主对用户目录的临时覆盖）：
@@ -105,7 +105,7 @@ NSIS 标准写法（`WriteRegStr HKCU ...\Uninstall\PDF2MD` + `WriteUninstaller`
 | 组成 | 体积 |
 | --- | --- |
 | Python 3.12 运行时 + tkinter（PyInstaller onedir） | 31.6 MB 解压后 |
-| NSIS LZMA 压缩后的安装包 | **8.9 MB** |
+| NSIS LZMA 压缩后的安装包 | **9.0 MB** |
 | 便携 zip | 12.2 MB |
 | marker 引擎（不进包） | 约 514 MB（本机 marker-env） |
 | Indra 模型（不进包，首次转换下载） | 约 110 MB |
@@ -303,3 +303,67 @@ hint-bg = #fff4e6             # 暖橙底提示条
 这台机器上 `os.mkdir(path, 0o700)` 会建出连自己都读不了的目录（WinError 5），
 而 pytest 的 `tmp_path` 正好用 0o700 建目录。conftest 里按 Windows 文档语义忽略
 mode，不然所有用例都会卡在临时目录上。
+
+## 10. 2.1.3：llama-server 一键安装（点一下就好）
+
+### 真机跑通的（GitHub 真实下载）
+
+```
+$ LOCALAPPDATA=…\.tmp\laproxy PDF2MD.exe --install-llama
+目标目录：…\.tmp\laproxy\PDF2MD\bin
+  查询 llama.cpp 最新 release
+  找到 llama-b12926-bin-win-cpu-x64.zip（24.4 MB，b12926）
+  下载来源：GitHub
+  下载完成：24.4 MB
+  解压 llama-server 51/51
+  llama-server 就绪（1.1.0-dev）：…\bin\llama-server.exe
+
+$ LOCALAPPDATA=…\.tmp\laproxy PDF2MD.exe --llama-check
+llama-server：…\bin\llama-server.exe
+版本：b12926 1.1.0-dev
+均衡/精准模式可用。                    # 退出码 0
+
+$ LOCALAPPDATA=…\.tmp\laproxy PDF2MD.exe --install-llama
+  已经有可用的 llama-server（1.1.0-dev）：…     # 不重复下载，秒回
+```
+
+落盘 51 个文件（llama-server.exe + llama-server-impl.dll + ggml*.dll + mtmd.dll 等），
+`.llama-version` 记 `b12926 1.1.0-dev`；`--version` 实跑 0.3 秒返回。
+
+下载中间撞到过两次 `IncompleteRead`（GitHub/镜像半路断流），代码按“这个来源不行”
+换下一个来源后成功——这不是 mock，是真实网络。
+
+### 本地 HTTP 服务端到端（可重复，不依赖外网）
+
+用一份真实 24 MB 的 zip 起本地服务，走完整链路（查 release → 下载 → 解压 → 真跑）：
+
+```
+  查询 llama.cpp 最新 release
+  找到 llama-b12925-bin-win-cpu-x64.zip（24.4 MB，b12925）
+  下载完成：24.4 MB
+  llama-server 就绪（1.1.0-dev）：.tmp\llama-e2e\bin\llama-server.exe
+进度事件：442 条，最后一条：('解压 llama-server', 51, 51)
+版本：1.1.0-dev    文件数：52    标记：b12925 1.1.0-dev
+```
+
+### 失败路径（单测覆盖，13 个用例）
+
+| 场景 | 行为 |
+| --- | --- |
+| 查 release 断流（`IncompleteRead`） | 换下一个入口重试 |
+| 下载断流 / 非 zip（被网关替换） | 换下一个镜像；日志说明 |
+| 90 秒内不到 1/4 | 判“太慢”，换镜像 |
+| zip 里没有 llama-server.exe | 报“包结构变了”，清 staging |
+| 下载到的 exe 起不来 | 报“可能缺 VC++ 运行库”，不落盘 |
+| 已有可用版本 | 直接返回，不联网 |
+| zip 里带 `../` 路径 | 只取文件名，不会写到目录外 |
+
+### 这个会话的限制
+
+沙箱不允许在 `%LOCALAPPDATA%` 里**新建目录**（连空目录都是 WinError 5；已有文件能改），
+所以验证时把 `LOCALAPPDATA` 指到工作区。真实桌面上 `%LOCALAPPDATA%` 可写，
+引擎当初就装在那里。均衡/精准模式的**真实转换**仍未跑（要 2–3 GB GGUF），
+一键装好 llama-server 之后再点转换时会自动下模型。
+
+另外：界面截图在这个会话里抓不到（PowerShell 截屏进程被限制），配色/显隐用控件属性验过
+（见上一节）。

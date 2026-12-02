@@ -93,6 +93,11 @@ def engine_dir(settings: dict | None = None) -> Path:
     return data_dir() / "engine"
 
 
+def llama_dir() -> Path:
+    """llama-server 装在哪：数据目录下的 bin（和引擎发现链里的位置一致）。"""
+    return data_dir() / "bin"
+
+
 def log_dir() -> Path:
     path = data_dir() / "logs"
     try:

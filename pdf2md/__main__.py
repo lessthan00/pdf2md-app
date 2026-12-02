@@ -47,19 +47,48 @@ def _install_engine(target: str | None, fresh: bool = False) -> int:
     return 1
 
 
+def _install_llama() -> int:
+    """下载并安装 llama-server（均衡/精准模式用），不需要界面。"""
+    from . import runlog
+    from .llama import install_llama_server
+    from .settings import llama_dir, log_file
+
+    runlog.configure(log_file("engine"))
+    dest = llama_dir()
+    print(f"目标目录：{dest}")
+
+    def on_progress(stage: str, pct: int, total: int) -> None:
+        if total:
+            print(f"\r  {stage} {pct}%   ", end="", flush=True)
+
+    exe = install_llama_server(dest, on_log=lambda line: print(f"  {line}", flush=True),
+                               on_progress=on_progress)
+    print()
+    if exe:
+        print(f"llama-server 已就绪：{exe}")
+        print("均衡/精准模式现在可用（模型会在第一次转换时下载，约 2–3 GB）。")
+        return 0
+    print("llama-server 安装失败，看上面的日志", file=sys.stderr)
+    return 1
+
+
 def _llama_check(configured: str | None = None) -> int:
     """只看 llama-server（均衡/精准模式用），不碰引擎。"""
     from .engine import find_llama_server
+    from .llama import installed_llama_version
 
     found = find_llama_server(configured)
     if found:
+        version = installed_llama_version() if found.name == "llama-server.exe" else None
         print(f"llama-server：{found}")
+        if version:
+            print(f"版本：{version}")
         print("均衡/精准模式可用。")
         return 0
     print("没有找到 llama-server（均衡/精准模式需要它；快速/无 OCR 模式不需要）。")
-    print("  装法一：winget install llama.cpp")
-    print("  装法二：https://github.com/ggml-org/llama.cpp/releases 下载解压，")
-    print("          然后在“引擎设置”里填 llama-server.exe 的路径，或设环境变量")
+    print("  一键安装：PDF2MD.exe --install-llama（或在“引擎设置”里点“一键安装”）")
+    print("  手动装法：https://github.com/ggml-org/llama.cpp/releases 下载 llama-*-bin-win-cpu-x64.zip，")
+    print("          解压后在“引擎设置”里填 llama-server.exe 的路径，或设环境变量")
     print("          PDF2MD_LLAMA_SERVER=<路径>")
     return 1
 
@@ -161,6 +190,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--engine-check", action="store_true", help="探测 marker 引擎")
     parser.add_argument("--llama-check", action="store_true",
                         help="探测 llama-server（均衡/精准模式才需要）")
+    parser.add_argument("--install-llama", action="store_true",
+                        help="一键下载并安装 llama-server（联网约 25 MB）")
     parser.add_argument("--install-engine", action="store_true",
                         help="准备转换引擎：自动装 uv / Python / marker-pdf（联网）")
     parser.add_argument("--engine-dir", metavar="DIR", help="--install-engine 的安装目录")
@@ -189,6 +220,8 @@ def main(argv: list[str] | None = None) -> int:
         return _engine_check(args.engine)
     if args.llama_check:
         return _llama_check()
+    if args.install_llama:
+        return _install_llama()
     if args.convert:
         return _convert(args.convert, args.out, args.mode, args.pages, args.engine, args.no_images)
 

@@ -17,6 +17,7 @@ from .engine import (ConversionJob, Engine, discover_engine, find_llama_server,
                      install_engine, mode_needs_llama, probe_engine,
                      resolve_llama_path, smoke_engine, uv_path)
 from .md2html import render_html
+from .llama import install_llama_server
 from . import runlog
 from .settings import data_dir, engine_dir, load_settings, log_dir, log_file, save_settings
 from .text import human_duration, human_size, pages_to_marker, parse_page_spec
@@ -39,6 +40,8 @@ DANGER = "#dc2626"
 DANGER_HOVER = "#b91c1c"
 LLAMA_BG = "#fff4e6"
 LLAMA_FG = "#b45309"
+LLAMA_INSTALL = "#0ea5e9"
+LLAMA_INSTALL_HOVER = "#0284c7"
 LLAMA_URL = "https://github.com/ggml-org/llama.cpp/releases"
 
 MODE_CHOICES = [
@@ -479,8 +482,8 @@ class PDF2MDApp:
             if mode_needs_llama(mode) and self.llama_server is None:
                 self.llama_hint.configure(
                     text=("⚠ 均衡/精准模式需要 llama-server：当前没找到。"
-                          "请先到“引擎设置”里配置 llama-server.exe（约 2–3 GB 模型按需下载），"
-                          "或者改用“快速”/“无 OCR”模式。"))
+                          "到“引擎设置”里点“一键安装 llama-server”（约 25 MB，自动下载解压）；"
+                          "模型在转换时再下（约 2–3 GB）。也可以改用“快速”/“无 OCR”模式。"))
                 self.llama_hint.grid()
             else:
                 self.llama_hint.grid_remove()
@@ -507,7 +510,7 @@ class PDF2MDApp:
                 if messagebox.askyesno(
                         APP_NAME,
                         "“均衡/精准”模式需要 llama-server，当前没有找到。\n\n"
-                        "到“引擎设置”里填 llama-server.exe 的路径（或装好后放进 PATH）。"
+                        "“引擎设置”里可以一键安装（联网约 25 MB），装完就能用。"
                         "不想装的话可以继续用“快速”模式。\n\n现在打开“引擎设置”吗？"):
                     self._open_engine_dialog()
                 self._revert_mode()
@@ -697,7 +700,7 @@ class PDF2MDApp:
             if messagebox.askyesno(
                     APP_NAME,
                     "“均衡/精准”模式需要 llama-server，当前没有找到。\n\n"
-                    "可以到“引擎设置”里配置，或者改用“快速”/“无 OCR”模式。\n\n"
+                    "“引擎设置”里可以一键安装，或者改用“快速”/“无 OCR”模式。\n\n"
                     "现在打开“引擎设置”吗？"):
                 self._open_engine_dialog()
             return
@@ -1001,6 +1004,8 @@ class EngineDialog:
         self.top.grab_set()
         self.top.resizable(False, False)
         self._installing = False
+        # tkinter 不是线程安全的：后台线程只往队列里塞回调，由主线程轮询执行。
+        self._queue: queue.Queue = queue.Queue()
 
         banner = tk.Frame(self.top, bg=VIVID, padx=20, pady=12)
         banner.pack(fill="x")
@@ -1048,7 +1053,19 @@ class EngineDialog:
         ttk.Button(llama_row, text="浏览…", width=7,
                    command=self._browse_llama).pack(side="left", padx=(8, 0))
         ttk.Button(llama_row, text="检测", command=self._probe_llama).pack(side="left", padx=(6, 0))
-        ttk.Button(llama_row, text="去哪下载？", command=self._open_llama_page).pack(side="left", padx=(6, 0))
+        llama_btns = tk.Frame(wrap, bg=CARD)
+        llama_btns.pack(fill="x", pady=(2, 2))
+        self.llama_install_btn = tk.Button(
+            llama_btns, text="⬇ 一键安装 llama-server（联网约 25 MB）",
+            command=self._auto_llama, bg=LLAMA_INSTALL, fg="white",
+            activebackground=LLAMA_INSTALL_HOVER, activeforeground="white",
+            relief="flat", bd=0, cursor="hand2",
+            font=("Microsoft YaHei UI", 9, "bold"), padx=12, pady=5,
+            highlightthickness=0,
+        )
+        self.llama_install_btn.pack(side="left")
+        ttk.Button(llama_btns, text="去哪下载？", command=self._open_llama_page).pack(
+            side="left", padx=(8, 0))
         self.llama_status = tk.Label(wrap, text="", bg=CARD, fg=MUTED, anchor="w",
                                      font=("Microsoft YaHei UI", 8), wraplength=660,
                                      justify="left")
@@ -1092,6 +1109,27 @@ class EngineDialog:
         self.top.protocol("WM_DELETE_WINDOW", self._close)
 
         self._refresh_resume()
+        self.top.after(100, self._poll)
+
+    # ------------------------------------------------------------ 主线程回调
+    def _call_soon(self, callback) -> None:
+        self._queue.put(callback)
+
+    def _poll(self) -> None:
+        """主线程轮询：后台线程要改界面，只能走这里。"""
+        try:
+            while True:
+                callback = self._queue.get_nowait()
+                try:
+                    callback()
+                except tk.TclError:
+                    pass
+        except queue.Empty:
+            pass
+        try:
+            self.top.after(100, self._poll)
+        except tk.TclError:
+            pass
 
     # ------------------------------------------------------------ 状态
     def _target(self) -> Path:
@@ -1126,7 +1164,7 @@ class EngineDialog:
         if threading.current_thread() is threading.main_thread():
             self._append(text)
         else:
-            self.top.after(0, lambda: self._append(text))
+            self._call_soon(lambda: self._append(text))
 
     def _append(self, text: str) -> None:
         try:
@@ -1154,7 +1192,7 @@ class EngineDialog:
         if threading.current_thread() is threading.main_thread():
             update()
         else:
-            self.top.after(0, update)
+            self._call_soon(update)
 
     # ------------------------------------------------------------ 交互
     def _browse(self) -> None:
@@ -1195,7 +1233,7 @@ class EngineDialog:
 
         def work() -> None:
             ok = probe_engine(python)
-            self.top.after(0, lambda: self._probe_done(ok, python))
+            self._call_soon(lambda: self._probe_done(ok, python))
 
         threading.Thread(target=work, daemon=True).start()
 
@@ -1218,9 +1256,10 @@ class EngineDialog:
             self.llama_status.configure(text=f"已找到：{found}", fg=GOOD)
         else:
             self.llama_status.configure(
-                text=("未找到。均衡/精准模式会失败，只差这个的话可以先用“快速”模式。"
-                      "下载：https://github.com/ggml-org/llama.cpp/releases"
-                      "（解压后填 llama-server.exe 路径，填它所在目录也认）"),
+                text=("未找到。点上面的“一键安装”自动下载解压（约 25 MB）；"
+                      "均衡/精准模式会失败，只差这个的话可以先用“快速”模式。"
+                      "也可以手动下载：https://github.com/ggml-org/llama.cpp/releases"
+                      "（填 llama-server.exe 路径或它所在目录）"),
                 fg=LLAMA_FG)
 
     def _browse_llama(self) -> None:
@@ -1257,6 +1296,48 @@ class EngineDialog:
         except Exception:  # noqa: BLE001 - 打不开浏览器就退化成提示
             messagebox.showinfo(APP_NAME, LLAMA_URL)
 
+    def _auto_llama(self) -> None:
+        """一键装 llama-server：查 release → 下载 → 解压 → 试跑。"""
+        if self._installing:
+            return
+        self._installing = True
+        self.llama_install_btn.configure(state="disabled")
+        self.install_btn.configure(state="disabled")
+        self.rebuild_btn.configure(state="disabled")
+        self.progress.configure(mode="determinate", maximum=100, value=0)
+        self.status.configure(text="正在安装 llama-server…", fg=MUTED)
+        self._log("开始安装 llama-server（Windows CPU 版）")
+
+        def work() -> None:
+            exe: Path | None = None
+            try:
+                exe = install_llama_server(None, self._log, self._on_progress)
+            except Exception as exc:  # noqa: BLE001 - 界面不能被下载异常带走
+                self._log(f"安装异常：{type(exc).__name__}: {exc}")
+            self._call_soon(lambda: self._llama_done(exe))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _llama_done(self, exe: Path | None) -> None:
+        self._installing = False
+        try:
+            self.progress.stop()
+            self.progress.configure(mode="determinate", value=100 if exe else 0)
+            self.llama_install_btn.configure(state="normal")
+            self.install_btn.configure(state="normal")
+            self.rebuild_btn.configure(state="normal")
+        except tk.TclError:
+            return
+        if exe is None:
+            self.status.configure(text="llama-server 安装失败（详情见日志）；可以继续用快速模式", fg=BAD)
+            return
+        self.llama_entry.delete(0, "end")
+        self.llama_entry.insert(0, str(exe))
+        self._save_llama(str(exe))
+        self.app.llama_server = exe
+        self.status.configure(text=f"llama-server 已就绪：{exe}", fg=GOOD)
+        self.app._after_engine_dialog()
+
 
     def _start(self, fresh: bool) -> None:
         if self._installing:
@@ -1264,6 +1345,7 @@ class EngineDialog:
         self._installing = True
         self.install_btn.configure(state="disabled")
         self.rebuild_btn.configure(state="disabled")
+        self.llama_install_btn.configure(state="disabled")
         self.progress.configure(mode="indeterminate")
         self.progress.start(12)
         self.status.configure(text="正在准备：uv → Python → marker-pdf…", fg=MUTED)
@@ -1276,7 +1358,7 @@ class EngineDialog:
                 ok = install_engine(target, self._log, self._on_progress, fresh=fresh)
             except Exception as exc:  # noqa: BLE001
                 self._log(f"安装异常：{type(exc).__name__}: {exc}")
-            self.top.after(0, lambda: self._install_done(ok, target))
+            self._call_soon(lambda: self._install_done(ok, target))
 
         threading.Thread(target=work, daemon=True).start()
 
@@ -1298,6 +1380,7 @@ class EngineDialog:
             self.progress.configure(mode="determinate", value=100 if ok else 0)
             self.install_btn.configure(state="normal")
             self.rebuild_btn.configure(state="normal")
+            self.llama_install_btn.configure(state="normal")
         except tk.TclError:
             return
         python = target / "Scripts" / "python.exe"
