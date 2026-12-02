@@ -106,8 +106,7 @@ def _inline(text: str, images: _ImageInliner | None = None) -> str:
     for match in _INLINE_RE.finditer(text):
         if match.start() > pos:
             out.append(_esc(text[pos:match.start()]))
-        kind = match.lastgroup
-        # lastgroup 指到最内层分组，这里用几个显式判断更稳
+        # 用显式分组判断，比 lastgroup 稳（有嵌套分组）
         if match.group("code") is not None:
             out.append(f"<code>{_esc(match.group(2))}</code>")
         elif match.group("img") is not None:

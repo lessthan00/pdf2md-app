@@ -23,6 +23,8 @@ DEFAULTS: dict = {
     "mode": "fast",
     "formats": ["md", "html"],
     "extract_images": True,
+    "inline_images": False,
+    "keep_headers": False,
     "overwrite": "rename",
     "engine_python": "",
     "last_dir": "",

@@ -1,0 +1,107 @@
+# 验证记录
+
+环境：Windows 11（10.0.26300），Python 3.12.13，marker-pdf **2.2.1**，
+PyInstaller 6.22.3，NSIS 3（`C:\Program Files (x86)\NSIS`），
+本机已有引擎 `C:\Users\38149\marker-env`。
+
+## 1. 单元测试
+
+```
+$ .venv-build\Scripts\python.exe -m pytest -q
+.......................................................                  [100%]
+55 passed
+```
+
+覆盖：页码范围解析、单位换算、Markdown→HTML（标题/目录/表格/列表/代码/公式/
+图片内嵌/转义/硬换行）、设置读写（含损坏文件、便携模式）、引擎发现顺序与
+探测失败、转换子进程协议（成功/worker 报错/崩溃回落/参数透传/取消路径）、
+worker 的 tqdm 解析（计数与字节两种进度、去重、日志透传）。
+
+## 2. 源码直接跑（不经打包）
+
+```
+$ python -m pdf2md --engine-check
+引擎：marker 2.2.1 · 用户目录 marker-env
+解释器：C:\Users\38149\marker-env\Scripts\python.exe
+
+$ python -m pdf2md --selftest
+selftest: widgets=1 size=1040x740
+
+$ python -m pdf2md --convert "…\《论再生产》讲稿.pdf" --out .tmp\out2 --pages 1-3 --mode fast
+→ 《论再生产》讲稿.pdf
+   PDF 共 12 页
+   检查 OCR 模型（首次使用会联网下载）
+   · Indra 模型：C:\Users\38149\.cache\huggingface\hub\models--datalab-to--indra-ocr\snapshots\a04fa100…
+   加载 marker 引擎
+   模型已就绪，开始解析页面
+   重标区块 1/20 … 生成 Markdown 20/20
+   · 完成：《论再生产》讲稿（9.5s）
+   Markdown：《论再生产》讲稿.md   HTML：《论再生产》讲稿.html
+```
+
+产物：`<名>.md`、`<名>.html`、`<名>_meta.json`（图片放同一目录）。
+
+## 3. 打包后的 exe（onedir）
+
+```
+$ dist\PDF2MD\PDF2MD.exe --selftest
+selftest: widgets=1 size=1040x740          # 退出码 0
+
+$ dist\PDF2MD\PDF2MD.exe --engine-check
+引擎：marker 2.2.1 · 用户目录 marker-env   # 退出码 0
+
+$ time dist\PDF2MD\PDF2MD.exe --convert "…\《论再生产》讲稿.pdf" --out .tmp\final-out --pages 1-4 --mode fast
+   … 完成：《论再生产》讲稿（8.5s）
+real 0m9.6s
+```
+
+4 页 / 8.5 秒（CPU，快速模式），输出 md 8.2 KB、html 13.8 KB、meta 8.9 KB。
+
+## 4. 安装包
+
+```
+安装包：dist\PDF2MD-Setup-2.0.0.exe   (8.9 MB)
+exe 目录：dist\PDF2MD                  (31.4 MB)
+便携包：dist\PDF2MD-2.0.0-portable.zip (12.1 MB)
+```
+
+静默安装到工作区目录（避开宿主对用户目录的临时覆盖）：
+
+```
+$ python .tmp/verify_install.py
+install rc: 0
+installed: ['PDF2MD.exe', 'Uninstall.exe', '_internal', '快速上手.txt']
+engine-check rc: 0
+```
+
+安装后的目录结构正确（exe + `_internal` + 快速上手），装好的 exe 能正常探测引擎。
+
+用带步骤日志的安装包逐条验证过安装脚本的执行顺序：`onInit → exe → 快速上手 →
+_internal → Uninstall.exe → 开始菜单 → 桌面快捷方式 → 写注册表 → 完成`，
+每一步都执行到了。
+
+### 本环境没法验证的两件事（不是程序问题）
+
+这台机器上命令跑在临时覆盖层里：**工作区之外的写入（注册表、桌面/开始菜单、
+`%TEMP%`）在命令结束后会消失**。表现就是：
+
+* PyInstaller onefile 报 `Could not create temporary directory!`（所以改成 onedir）；
+* 安装包默认安装在 `%LOCALAPPDATA%\Programs` 时文件不落地；
+* 卸载器读不到 `InstallLocation`，于是清不掉文件。
+
+同一个命令内先写后读是正常的（`reg add` + `reg query` 可见），换个命令就没了。
+所以「桌面快捷方式、开始菜单、卸载」这三项请在真实桌面环境里点一遍；脚本用的是
+NSIS 标准写法（`WriteRegStr HKCU ...\Uninstall\PDF2MD` + `WriteUninstaller`），
+安装文件、目录层级、静默开关都已经验证。
+
+## 5. 体积账
+
+| 组成 | 体积 |
+| --- | --- |
+| Python 3.12 运行时 + tkinter（PyInstaller onedir） | 31.4 MB 解压后 |
+| NSIS LZMA 压缩后的安装包 | **8.9 MB** |
+| 便携 zip | 12.1 MB |
+| marker 引擎（不进包） | 约 514 MB（本机 marker-env） |
+| Indra 模型（不进包，首次转换下载） | 约 110 MB |
+
+安装包里没有任何模型、torch、onnxruntime 或第三方 Python 包。

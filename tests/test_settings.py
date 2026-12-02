@@ -1,0 +1,69 @@
+"""settings.py 的单元测试：默认值、原子保存、损坏文件、便携模式。"""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from pdf2md import settings as settings_module
+
+
+@pytest.fixture()
+def local_appdata(tmp_path, monkeypatch):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    monkeypatch.setattr(settings_module, "is_portable", lambda: False)
+    return tmp_path
+
+
+def test_defaults(local_appdata):
+    loaded = settings_module.load_settings()
+    assert loaded["mode"] == "fast"
+    assert loaded["formats"] == ["md", "html"]
+    assert loaded["engine_python"] == ""
+
+
+def test_roundtrip(local_appdata):
+    values = settings_module.load_settings()
+    values["engine_python"] = r"C:\Users\x\marker-env\Scripts\python.exe"
+    values["mode"] = "no_ocr"
+    assert settings_module.save_settings(values)
+
+    again = settings_module.load_settings()
+    assert again["engine_python"] == values["engine_python"]
+    assert again["mode"] == "no_ocr"
+
+
+def test_saved_in_data_dir(local_appdata):
+    settings_module.save_settings(settings_module.load_settings())
+    path = settings_module.settings_path()
+    assert path.is_file()
+    assert path.parent == local_appdata / "PDF2MD"
+    assert settings_module.log_dir().is_dir()
+
+
+def test_corrupt_file_falls_back_to_defaults(local_appdata):
+    path = settings_module.settings_path()
+    path.write_text("{ not json", encoding="utf-8")
+    assert settings_module.load_settings()["mode"] == "fast"
+
+
+def test_unknown_and_wrong_typed_keys_are_ignored(local_appdata):
+    path = settings_module.settings_path()
+    path.write_text(json.dumps({"mode": 123, "nonsense": True, "pages": "1-3"}),
+                    encoding="utf-8")
+    loaded = settings_module.load_settings()
+    assert loaded["mode"] == "fast"       # 类型不对 → 用默认值
+    assert loaded["pages"] == "1-3"
+    assert "nonsense" not in loaded
+
+
+def test_portable_mode(tmp_path, monkeypatch):
+    exe_dir = tmp_path / "app"
+    exe_dir.mkdir()
+    (exe_dir / settings_module.PORTABLE_MARKER).write_text("", encoding="utf-8")
+    monkeypatch.setattr(settings_module, "app_root", lambda: exe_dir)
+    monkeypatch.setattr(settings_module, "is_portable", lambda: True)
+    assert settings_module.data_dir() == exe_dir / "data"
+    assert settings_module.data_dir().is_dir()

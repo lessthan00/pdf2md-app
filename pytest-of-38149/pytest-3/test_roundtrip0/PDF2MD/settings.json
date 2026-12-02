@@ -1,0 +1,17 @@
+{
+  "out_mode": "source",
+  "out_dir": "",
+  "pages": "",
+  "mode": "no_ocr",
+  "formats": [
+    "md",
+    "html"
+  ],
+  "extract_images": true,
+  "inline_images": false,
+  "keep_headers": false,
+  "overwrite": "rename",
+  "engine_python": "C:\\Users\\x\\marker-env\\Scripts\\python.exe",
+  "last_dir": "",
+  "window": "1040x740"
+}

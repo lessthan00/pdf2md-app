@@ -1,0 +1,37 @@
+PDF2MD —— PDF 转 Markdown / HTML
+================================
+
+这个程序很小，因为它只装了界面；干活的 marker 引擎和识别模型都是按需加载的。
+
+一、第一次用
+1. 打开 PDF2MD，右上角会显示引擎状态。
+2. 电脑上已经有 marker 的话（比如 %USERPROFILE%\marker-env），会自动认出来。
+3. 没有也没关系：点右上角“引擎设置”，点“自动安装引擎（需联网）”。
+   程序会用 uv 在自己的数据目录里建一个独立环境装 marker，不动系统 Python。
+   首次约 300–600 MB，取决于网络。
+4. 第一次转换时，识别模型会从 Hugging Face 下载（快速模式约 100–200 MB，
+   均衡/精准模式要下载 Surya VLM，约 2–3 GB）。进度条会显示“下载模型”。
+
+二、怎么用
+* 把 PDF 拖进窗口，或者点“添加 PDF”。
+* 选保存位置（源文件旁 / 指定目录）、输出格式（Markdown、HTML）。
+* 转换模式：
+  快速（推荐 CPU）：Indra ONNX 版面 + 行级 OCR，体积小、纯 CPU 也快。
+  无 OCR：只取 PDF 文字层，最快，扫描件不适合。
+  均衡：表格/公式/中文排版更准，但要 Surya VLM 大模型和 llama-server，慢。
+* 点“开始转换”。输出是一人一个文件夹：<文件名>.md、<文件名>.html、<文件名>_meta.json，
+  外加提取出来的图片。
+
+三、命令行（可选）
+  PDF2MD.exe --engine-check
+  PDF2MD.exe --convert "D:\a.pdf" "D:\b.pdf" --out D:\out --mode fast --pages 1-5
+
+四、便携模式
+在 PDF2MD.exe 旁边放一个空文件 pdf2md.portable，设置和日志就写到 exe 旁的 data\ 里。
+
+五、数据位置
+  %LOCALAPPDATA%\PDF2MD\settings.json   设置
+  %LOCALAPPDATA%\PDF2MD\logs\           转换日志
+  %LOCALAPPDATA%\PDF2MD\engine\         自动安装的 marker 环境（如果安装过）
+
+卸载时不会动已下载的模型缓存（%USERPROFILE%\.cache\huggingface 等）。

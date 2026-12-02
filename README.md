@@ -1,0 +1,99 @@
+# PDF2MD —— 小前端 + marker 引擎 + 模型按需下载
+
+把 PDF 转成 Markdown / HTML 的 Windows 桌面小工具。界面很轻（tkinter，零第三方依赖），
+干活的是本机的 [marker-pdf](https://github.com/datalab-to/marker)，模型第一次转换时才下载。
+
+**安装包只有 8.9 MB** —— 因为里面根本没有引擎和模型，只有界面。
+
+| 东西 | 在哪 | 多大 |
+| --- | --- | --- |
+| GUI 安装包 | `dist/PDF2MD-Setup-2.0.0.exe` | **8.9 MB** |
+| 安装后占盘 | `%LOCALAPPDATA%\Programs\PDF2MD` | 35 MB |
+| marker 引擎 | 你已有的 `~\marker-env`，或程序现装 | 约 0.5 GB（不随包发） |
+| 识别模型（快速模式） | `~/.cache/huggingface` | 约 110 MB（首次转换下载） |
+| 识别模型（均衡/精准） | 同上 + llama-server | 约 2–3 GB（按需，未内置） |
+
+## 为什么能这么小
+
+1. **前端零依赖**：tkinter + 标准库。HTML 预览是自带的 Markdown 渲染器（`pdf2md/md2html.py`），
+   不引 markdown-it / pygments 之类。
+2. **引擎不在包里**：`pdf2md/engine.py` 按顺序找现成的 marker 解释器——
+   环境变量 → 用户指定 → 程序自己的 `data\engine` → `~\marker-env` → 当前解释器 → PATH。
+   找不到时，界面里点一下“自动安装引擎”用 `uv` 在独立环境里现装，不碰系统 Python。
+3. **模型按需下载**：转换前 worker 只做一次模型检查，缺什么交给 marker/Indra 自己从
+   Hugging Face 拉，进度通过 stderr 代理解析成界面进度条（“下载模型 45%”）。
+4. **转换跑在独立进程里**：GUI 进程不加载 torch/onnx，启动快、崩了也不连累界面，
+   取消就是杀进程。
+
+## 目录结构
+
+```
+pdf2md-app/
+├─ pdf2md/                GUI 与打包层（零第三方依赖）
+│  ├─ gui.py              tkinter 界面：拖放、批量、进度、日志、引擎设置
+│  ├─ engine.py           引擎发现/安装 + 转换子进程
+│  ├─ md2html.py          零依赖 Markdown → HTML（目录、表格、公式、图片内嵌）
+│  ├─ settings.py         设置与数据目录（支持便携模式）
+│  ├─ text.py             页码范围、体积/耗时格式化
+│  └─ __main__.py         CLI：GUI / --engine-check / --convert
+├─ worker/
+│  └─ marker_worker.py    在 marker 环境里跑的转换器（JSON 行协议）
+├─ packaging/             launcher.py、图标、版本信息、快速上手
+├─ installer/pdf2md.nsi   NSIS 安装包脚本
+├─ scripts/               build.py（打包）、make_icon.py（生成图标）
+├─ tests/                 pytest：55 个用例
+└─ docs/                  ARCHITECTURE.md、VERIFY.md
+```
+
+## 用起来
+
+**界面**：拖 PDF 进窗口 → 选输出格式/模式 → 开始转换。每个 PDF 一个文件夹：
+`<名字>.md`、`<名字>.html`、`<名字>_meta.json` 和提取出来的图片。
+
+**命令行**（同一个 exe，无需界面）：
+
+```bat
+PDF2MD.exe --engine-check
+PDF2MD.exe --convert "D:\a.pdf" "D:\b.pdf" --out D:\out --mode fast --pages 1-5
+```
+
+**便携模式**：exe 旁边放个空文件 `pdf2md.portable`，设置和日志就写到 `data\`。
+
+## 三种转换模式
+
+| 模式 | 引擎 | 适合 | 代价 |
+| --- | --- | --- | --- |
+| 快速（默认） | Indra ONNX 版面 + 行级 OCR | 绝大多数 PDF，纯 CPU | 首次下载约 110 MB 模型 |
+| 无 OCR | 只用 PDF 文字层 | 电子版、追求速度 | 扫描件没有字 |
+| 均衡 / 精准 | Surya VLM（llama-server） | 表格、公式、复杂中文排版 | 要装 llama-server、下 2–3 GB 模型 |
+
+均衡/精准模式依赖外部 `llama-server`，没有时程序会在日志里提示并建议改用快速模式。
+
+## 自己构建
+
+```bash
+uv venv .venv-build --python 3.12
+uv pip install --python .venv-build/Scripts/python.exe pyinstaller pytest
+python scripts/make_icon.py                 # 生成 pdf2md.ico
+python scripts/build.py                     # onedir exe + NSIS 安装包
+python -m pytest -q                         # 55 passed
+```
+
+默认打 **onedir**：onefile 每次启动都要把十几 MB 解压到 `%TEMP%`，在受限环境里
+（临时目录不可写、杀软盯着）会直接失败（`Could not create temporary directory!`）。
+onedir 装进安装目录后启动更快，NSIS 用 LZMA 压一下体积和单文件差不多。
+仍然需要单文件时：`python scripts/build.py --exe --onefile`。
+
+## 已知限制
+
+* 均衡/精准模式没打包 llama-server，需要自己装；默认的快速模式不依赖它。
+* HTML 里的公式用 MathJax CDN 渲染，离线时降级显示 TeX 原文。
+* 界面是中文，只测过 Windows 10/11 x64。
+* 拖放用 Win32 `WM_DROPFILES`，失败会自动禁用，不影响“添加 PDF”按钮。
+
+## 验证
+
+见 [docs/VERIFY.md](docs/VERIFY.md)：真机跑过的命令、真实转换耗时、打包体积。
+设计和协议细节见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
+
+MIT License。

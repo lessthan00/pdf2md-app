@@ -266,7 +266,8 @@ class PDF2MDApp:
         self.fmt_html = tk.BooleanVar(value=True)
         ttk.Checkbutton(fmt_row, text="Markdown", variable=self.fmt_md).pack(side="left", padx=(0, 16))
         ttk.Checkbutton(fmt_row, text="HTML（带目录）", variable=self.fmt_html).pack(side="left", padx=(0, 16))
-        ttk.Checkbutton(fmt_row, text="图片内嵌", variable=tk.BooleanVar(value=False)).pack(side="left")
+        self.inline_images = tk.BooleanVar(value=False)
+        ttk.Checkbutton(fmt_row, text="HTML 内嵌图片", variable=self.inline_images).pack(side="left")
 
         ttk.Label(options, text="转换模式", style="Section.TLabel").grid(row=2, column=0, sticky="w", **pad)
         mode_row = ttk.Frame(options)
@@ -284,7 +285,8 @@ class PDF2MDApp:
         misc_row.grid(row=3, column=1, sticky="ew", padx=(0, 16), pady=9)
         self.extract_images = tk.BooleanVar(value=True)
         ttk.Checkbutton(misc_row, text="提取图片", variable=self.extract_images).pack(side="left", padx=(0, 16))
-        ttk.Checkbutton(misc_row, text="保留页眉页脚", variable=tk.BooleanVar(value=False)).pack(side="left", padx=(0, 16))
+        self.keep_headers = tk.BooleanVar(value=False)
+        ttk.Checkbutton(misc_row, text="保留页眉页脚", variable=self.keep_headers).pack(side="left", padx=(0, 16))
         ttk.Label(misc_row, text="同名文件", style="Section.TLabel").pack(side="left")
         self.overwrite_combo = ttk.Combobox(misc_row, state="readonly", width=10,
                                             values=["自动改名", "覆盖", "跳过"])
@@ -523,6 +525,8 @@ class PDF2MDApp:
         values = [value for _, value in MODE_CHOICES]
         self.mode_combo.current(values.index(mode) if mode in values else 0)
         self.extract_images.set(bool(self.settings.get("extract_images", True)))
+        self.inline_images.set(bool(self.settings.get("inline_images", False)))
+        self.keep_headers.set(bool(self.settings.get("keep_headers", False)))
         self.fmt_md.set("md" in self.settings.get("formats", ["md", "html"]))
         self.fmt_html.set("html" in self.settings.get("formats", ["md", "html"]))
         overwrite = self.settings.get("overwrite", "rename")
@@ -537,6 +541,8 @@ class PDF2MDApp:
             mode=MODE_CHOICES[self.mode_combo.current()][1],
             formats=[v for v, on in (("md", self.fmt_md.get()), ("html", self.fmt_html.get())) if on] or ["md"],
             extract_images=self.extract_images.get(),
+            inline_images=self.inline_images.get(),
+            keep_headers=self.keep_headers.get(),
             overwrite=["rename", "overwrite", "skip"][self.overwrite_combo.current()],
             window=f"{self.root.winfo_width()}x{self.root.winfo_height()}",
         )
@@ -582,7 +588,8 @@ class PDF2MDApp:
             formats=formats,
             out_root=out_root,
             overwrite=["rename", "overwrite", "skip"][self.overwrite_combo.current()],
-            inline_images=False,
+            inline_images=self.inline_images.get(),
+            keep_headers=self.keep_headers.get(),
         )
         self.worker = threading.Thread(target=self._run_batch, args=(options,), daemon=True)
         self.worker.start()
@@ -629,6 +636,7 @@ class PDF2MDApp:
                 engine, source, out_root,
                 mode=options["mode"], pages=options["pages"],
                 no_images=options["no_images"],
+                keep_headers_footers=options.get("keep_headers", False),
                 on_event=on_event, on_log=on_log,
             )
             self.current_job = job

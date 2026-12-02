@@ -105,7 +105,7 @@ class StderrProxy(io.TextIOBase):
     def __init__(self, real: io.TextIOBase) -> None:
         self._real = real
         self._buffer = ""
-        self._last_pct: dict[str, int] = {}
+        self._last: dict[str, tuple] = {}
 
     @property
     def encoding(self) -> str:  # type: ignore[override]
@@ -148,19 +148,22 @@ class StderrProxy(io.TextIOBase):
             desc = _zh(match.group("desc"))
             num, den = _to_number(match.group("num")), _to_number(match.group("den"))
             if num is not None and den and den > 0 and den < 100000:
-                emit("progress", desc=desc, n=int(num), total=int(den))
+                key = (int(num), int(den))
+                if self._last.get(desc) != key:
+                    self._last[desc] = key
+                    emit("progress", desc=desc, n=key[0], total=key[1])
                 return
             pct = int(match.group("pct"))
-            if self._last_pct.get(desc) != pct:
-                self._last_pct[desc] = pct
+            if self._last.get(desc) != pct:
+                self._last[desc] = pct
                 emit("progress", desc=desc, n=pct, total=100)
             return
         bare = _BARE_TQDM_RE.match(stripped)
         if bare:
             pct = int(bare.group("pct"))
             desc = "处理中"
-            if self._last_pct.get(desc) != pct:
-                self._last_pct[desc] = pct
+            if self._last.get(desc) != pct:
+                self._last[desc] = pct
                 emit("progress", desc=desc, n=pct, total=100)
             return
         # 不是进度条：当普通日志
