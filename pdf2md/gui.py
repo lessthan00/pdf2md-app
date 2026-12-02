@@ -1,0 +1,952 @@
+"""tkinter 界面：拖放、批量队列、进度、取消、引擎状态。"""
+
+from __future__ import annotations
+
+import ctypes
+import ctypes.wintypes
+import os
+import queue
+import threading
+import tkinter as tk
+from pathlib import Path
+from tkinter import filedialog, messagebox, ttk
+
+from . import APP_NAME, APP_TITLE, __version__
+from .engine import ConversionJob, Engine, discover_engine, install_engine, probe_engine, uv_path
+from .md2html import render_html
+from .settings import load_settings, save_settings, data_dir, log_dir
+from .text import human_duration, human_size, pages_to_marker, parse_page_spec
+
+BG = "#f4f6f9"
+CARD = "#ffffff"
+BORDER = "#e4e8ee"
+TEXT = "#1f2937"
+MUTED = "#6b7280"
+PRIMARY = "#2f6fed"
+PRIMARY_HOVER = "#255ee0"
+GOOD = "#0f9d58"
+BAD = "#d93025"
+WARN = "#b26a00"
+
+MODE_CHOICES = [
+    ("快速（CPU 推荐）", "fast"),
+    ("均衡（表格/公式更强、更慢）", "balanced"),
+    ("无 OCR（只要文字层、最快）", "no_ocr"),
+]
+
+
+def _resource(*parts: str) -> Path:
+    from . import APP_ROOT
+
+    return APP_ROOT.joinpath(*parts)
+
+
+def _round_rect(canvas: tk.Canvas, x1, y1, x2, y2, r, **kwargs):
+    points = [
+        x1 + r, y1, x2 - r, y1, x2, y1, x2, y1 + r, x2, y2 - r, x2, y2,
+        x2 - r, y2, x1 + r, y2, x1, y2, x1, y2 - r, x1, y1 + r, x1, y1,
+    ]
+    return canvas.create_polygon(points, smooth=True, **kwargs)
+
+
+class DropInterceptor:
+    """用 Win32 的 WM_DROPFILES 实现拖放，免掉额外依赖。
+
+    这里必须把每个 Win32 函数的 argtypes/restype 都写死：64 位下指针一旦被
+    ctypes 当成 c_int 截断，CallWindowProcW 就会把进程写崩。
+    """
+
+    WM_DROPFILES = 0x0233
+    GWLP_WNDPROC = -4
+
+    _LRESULT = ctypes.c_ssize_t
+    _WNDPROC = ctypes.WINFUNCTYPE(
+        ctypes.c_ssize_t,
+        ctypes.wintypes.HWND,
+        ctypes.wintypes.UINT,
+        ctypes.wintypes.WPARAM,
+        ctypes.wintypes.LPARAM,
+    )
+
+    def __init__(self, hwnd: int, callback):
+        self._callback = callback
+        self._hwnd = ctypes.wintypes.HWND(hwnd)
+        self._user32 = ctypes.WinDLL("user32", use_last_error=True)
+        self._shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+        self._bind_api()
+
+        self._old = self._user32.GetWindowLongPtrW(self._hwnd, self.GWLP_WNDPROC)
+        self._proc = self._WNDPROC(self._handle)
+        self._user32.SetWindowLongPtrW(self._hwnd, self.GWLP_WNDPROC, self._proc)
+        self._shell32.DragAcceptFiles(self._hwnd, True)
+
+    def _bind_api(self) -> None:
+        user32, shell32 = self._user32, self._shell32
+        pointer = ctypes.wintypes.HANDLE
+        user32.GetWindowLongPtrW.argtypes = [pointer, ctypes.c_int]
+        user32.GetWindowLongPtrW.restype = ctypes.c_void_p
+        user32.SetWindowLongPtrW.argtypes = [pointer, ctypes.c_int, self._WNDPROC]
+        user32.SetWindowLongPtrW.restype = ctypes.c_void_p
+        user32.CallWindowProcW.argtypes = [
+            ctypes.c_void_p,
+            ctypes.wintypes.HWND,
+            ctypes.wintypes.UINT,
+            ctypes.wintypes.WPARAM,
+            ctypes.wintypes.LPARAM,
+        ]
+        user32.CallWindowProcW.restype = self._LRESULT
+
+        shell32.DragAcceptFiles.argtypes = [ctypes.wintypes.HWND, ctypes.wintypes.BOOL]
+        shell32.DragAcceptFiles.restype = None
+        shell32.DragQueryFileW.argtypes = [
+            ctypes.c_void_p, ctypes.wintypes.UINT, ctypes.wintypes.LPWSTR, ctypes.wintypes.UINT,
+        ]
+        shell32.DragQueryFileW.restype = ctypes.wintypes.UINT
+        shell32.DragFinish.argtypes = [ctypes.c_void_p]
+        shell32.DragFinish.restype = None
+
+    def _handle(self, hwnd, msg, wparam, lparam):
+        if msg == self.WM_DROPFILES:
+            try:
+                paths = self._read_files(wparam)
+            except OSError:
+                paths = []
+            finally:
+                self._shell32.DragFinish(ctypes.c_void_p(wparam))
+            if paths:
+                try:
+                    self._callback(paths)
+                except Exception:  # noqa: BLE001 - 拖放出错不能连累窗口过程
+                    pass
+            return 0
+        return self._user32.CallWindowProcW(ctypes.c_void_p(self._old), hwnd, msg, wparam, lparam)
+
+    def _read_files(self, hdrop) -> list[str]:
+        handle = ctypes.c_void_p(hdrop)
+        count = self._shell32.DragQueryFileW(handle, 0xFFFFFFFF, None, 0)
+        result: list[str] = []
+        for index in range(int(count)):
+            length = int(self._shell32.DragQueryFileW(handle, index, None, 0))
+            buffer = ctypes.create_unicode_buffer(length + 1)
+            self._shell32.DragQueryFileW(handle, index, buffer, length + 1)
+            if buffer.value:
+                result.append(buffer.value)
+        return result
+
+
+class PDF2MDApp:
+    def __init__(self, root: tk.Tk) -> None:
+        self.root = root
+        self.settings = load_settings()
+        self.files: list[Path] = []
+        self.outputs: dict[int, list[Path]] = {}
+        self.engine: Engine | None = None
+        self.engine_checking = False
+        self.queue: queue.Queue = queue.Queue()
+        self.worker: threading.Thread | None = None
+        self.current_job: ConversionJob | None = None
+        self.cancel_event = threading.Event()
+        self._drop = None
+
+        root.title(APP_TITLE)
+        root.geometry(self.settings.get("window", "1040x740"))
+        root.minsize(920, 640)
+        root.configure(bg=BG)
+        try:
+            root.iconbitmap(default=str(_resource("pdf2md.ico")))
+        except tk.TclError:
+            pass
+
+        self._init_style()
+        self._build()
+        self._load_state()
+        self._bind_drop()
+        root.protocol("WM_DELETE_WINDOW", self._on_close)
+        root.after(80, self._drain)
+        self.root.after(200, self._check_engine_async)
+
+    # ------------------------------------------------------------- 外观
+    def _init_style(self) -> None:
+        style = ttk.Style(self.root)
+        style.theme_use("clam")
+        default_font = ("Microsoft YaHei UI", 9)
+        self.root.option_add("*Font", default_font)
+        style.configure(".", font=default_font, background=CARD, foreground=TEXT)
+        style.configure("TFrame", background=CARD)
+        style.configure("Page.TFrame", background=BG)
+        style.configure("TLabel", background=CARD, foreground=TEXT)
+        style.configure("Muted.TLabel", background=CARD, foreground=MUTED, font=("Microsoft YaHei UI", 8))
+        style.configure("Title.TLabel", background=BG, foreground=TEXT, font=("Microsoft YaHei UI", 15, "bold"))
+        style.configure("Sub.TLabel", background=BG, foreground=MUTED, font=("Microsoft YaHei UI", 9))
+        style.configure("Section.TLabel", background=CARD, foreground=MUTED,
+                        font=("Microsoft YaHei UI", 8, "bold"))
+        style.configure("TCheckbutton", background=CARD, foreground=TEXT, padding=(0, 2))
+        style.map("TCheckbutton", background=[("active", CARD)])
+        style.configure("TRadiobutton", background=CARD, foreground=TEXT, padding=(0, 2))
+        style.map("TRadiobutton", background=[("active", CARD)])
+        style.configure("TButton", padding=(10, 5), background=CARD, bordercolor=BORDER,
+                        focuscolor=CARD, relief="flat")
+        style.map("TButton", background=[("active", "#f3f5f8")])
+        style.configure("Accent.TButton", padding=(18, 8), background=PRIMARY, foreground="white",
+                        bordercolor=PRIMARY, font=("Microsoft YaHei UI", 9, "bold"))
+        style.map("Accent.TButton",
+                  background=[("disabled", "#b9c7e8"), ("active", PRIMARY_HOVER)],
+                  foreground=[("disabled", "#f4f7ff")])
+        style.configure("TEntry", fieldbackground=CARD, bordercolor=BORDER, padding=(6, 4))
+        style.configure("TCombobox", fieldbackground=CARD, bordercolor=BORDER, padding=(6, 3),
+                        background=CARD, arrowcolor=MUTED)
+        style.map("TCombobox", fieldbackground=[("readonly", CARD)])
+        style.configure("Treeview", background=CARD, fieldbackground=CARD, foreground=TEXT,
+                        rowheight=30, borderwidth=0)
+        style.configure("Treeview.Heading", background="#fafbfc", foreground=MUTED,
+                        font=("Microsoft YaHei UI", 8, "bold"), relief="flat", padding=(6, 6))
+        style.map("Treeview.Heading", background=[("active", "#f3f5f8")])
+        style.map("Treeview", background=[("selected", "#e8f0fe")], foreground=[("selected", TEXT)])
+        style.configure("Horizontal.TProgressbar", background=PRIMARY, troughcolor="#e9edf3",
+                        bordercolor="#e9edf3", lightcolor=PRIMARY, darkcolor=PRIMARY, thickness=8)
+
+    def _card(self, parent) -> tk.Frame:
+        return tk.Frame(parent, bg=CARD, highlightbackground=BORDER, highlightthickness=1, bd=0)
+
+    def _build(self) -> None:
+        page = ttk.Frame(self.root, style="Page.TFrame", padding=(16, 12, 16, 10))
+        page.pack(fill="both", expand=True)
+        page.columnconfigure(0, weight=1)
+        page.rowconfigure(3, weight=1)
+
+        # 头部
+        header = ttk.Frame(page, style="Page.TFrame")
+        header.grid(row=0, column=0, sticky="ew", pady=(0, 10))
+        logo = tk.Canvas(header, width=42, height=42, bg=BG, highlightthickness=0)
+        logo.pack(side="left")
+        _round_rect(logo, 2, 2, 40, 40, 10, fill=PRIMARY, outline="")
+        logo.create_rectangle(12, 9, 28, 27, fill="white", outline="")
+        for i in range(3):
+            logo.create_line(15, 13 + i * 5, 25, 13 + i * 5, fill="#c9d4ea")
+        logo.create_rectangle(18, 27, 22, 33, fill="#f59e0b", outline="")
+        logo.create_polygon(15, 32, 25, 32, 20, 37, fill="#f59e0b", outline="")
+
+        titles = ttk.Frame(header, style="Page.TFrame")
+        titles.pack(side="left", padx=(10, 0))
+        ttk.Label(titles, text=APP_NAME, style="Title.TLabel").pack(anchor="w")
+        ttk.Label(titles, text="PDF → Markdown / HTML · 本地转换 · 引擎按需加载",
+                  style="Sub.TLabel").pack(anchor="w")
+
+        self.engine_dot = tk.Label(header, text="●", bg=BG, fg=MUTED, font=("Segoe UI", 12))
+        self.engine_dot.pack(side="right", padx=(6, 4))
+        self.engine_label = tk.Label(header, text="正在检测引擎…", bg=BG, fg=MUTED,
+                                     font=("Microsoft YaHei UI", 9))
+        self.engine_label.pack(side="right")
+        ttk.Button(header, text="引擎设置", command=self._open_engine_dialog).pack(side="right", padx=8)
+
+        # 选项卡
+        options = self._card(page)
+        options.grid(row=1, column=0, sticky="ew", pady=(0, 10))
+        options.columnconfigure(1, weight=1)
+        pad = {"padx": (16, 12), "pady": 9}
+
+        ttk.Label(options, text="保存位置", style="Section.TLabel").grid(row=0, column=0, sticky="w", **pad)
+        out_row = ttk.Frame(options)
+        out_row.grid(row=0, column=1, sticky="ew", padx=(0, 16), pady=9)
+        out_row.columnconfigure(2, weight=1)
+        self.out_mode = tk.StringVar(value="source")
+        ttk.Radiobutton(out_row, text="源文件旁", value="source", variable=self.out_mode,
+                        command=self._sync_out_mode).grid(row=0, column=0, padx=(0, 12))
+        ttk.Radiobutton(out_row, text="指定目录", value="custom", variable=self.out_mode,
+                        command=self._sync_out_mode).grid(row=0, column=1, padx=(0, 12))
+        self.out_entry = ttk.Entry(out_row)
+        self.out_entry.grid(row=0, column=2, sticky="ew")
+        self.browse_btn = ttk.Button(out_row, text="浏览…", width=7, command=self._choose_out_dir)
+        self.browse_btn.grid(row=0, column=3, padx=(8, 0))
+
+        ttk.Label(options, text="输出格式", style="Section.TLabel").grid(row=1, column=0, sticky="w", **pad)
+        fmt_row = ttk.Frame(options)
+        fmt_row.grid(row=1, column=1, sticky="ew", padx=(0, 16), pady=9)
+        self.fmt_md = tk.BooleanVar(value=True)
+        self.fmt_html = tk.BooleanVar(value=True)
+        ttk.Checkbutton(fmt_row, text="Markdown", variable=self.fmt_md).pack(side="left", padx=(0, 16))
+        ttk.Checkbutton(fmt_row, text="HTML（带目录）", variable=self.fmt_html).pack(side="left", padx=(0, 16))
+        ttk.Checkbutton(fmt_row, text="图片内嵌", variable=tk.BooleanVar(value=False)).pack(side="left")
+
+        ttk.Label(options, text="转换模式", style="Section.TLabel").grid(row=2, column=0, sticky="w", **pad)
+        mode_row = ttk.Frame(options)
+        mode_row.grid(row=2, column=1, sticky="ew", padx=(0, 16), pady=9)
+        self.mode_combo = ttk.Combobox(mode_row, state="readonly", width=30,
+                                       values=[label for label, _ in MODE_CHOICES])
+        self.mode_combo.pack(side="left")
+        ttk.Label(mode_row, text="页码范围", style="Section.TLabel").pack(side="left", padx=(18, 8))
+        self.pages_entry = ttk.Entry(mode_row, width=18)
+        self.pages_entry.pack(side="left")
+        ttk.Label(mode_row, text="留空=全部，如 1-5,8", style="Muted.TLabel").pack(side="left", padx=(8, 0))
+
+        ttk.Label(options, text="其他", style="Section.TLabel").grid(row=3, column=0, sticky="w", **pad)
+        misc_row = ttk.Frame(options)
+        misc_row.grid(row=3, column=1, sticky="ew", padx=(0, 16), pady=9)
+        self.extract_images = tk.BooleanVar(value=True)
+        ttk.Checkbutton(misc_row, text="提取图片", variable=self.extract_images).pack(side="left", padx=(0, 16))
+        ttk.Checkbutton(misc_row, text="保留页眉页脚", variable=tk.BooleanVar(value=False)).pack(side="left", padx=(0, 16))
+        ttk.Label(misc_row, text="同名文件", style="Section.TLabel").pack(side="left")
+        self.overwrite_combo = ttk.Combobox(misc_row, state="readonly", width=10,
+                                            values=["自动改名", "覆盖", "跳过"])
+        self.overwrite_combo.current(0)
+        self.overwrite_combo.pack(side="left", padx=(8, 0))
+
+        # 文件卡
+        files_card = self._card(page)
+        files_card.grid(row=2, column=0, sticky="nsew", pady=(0, 10))
+        files_card.columnconfigure(0, weight=1)
+        files_card.rowconfigure(1, weight=1)
+        page.rowconfigure(2, weight=1)
+
+        toolbar = ttk.Frame(files_card)
+        toolbar.grid(row=0, column=0, sticky="ew", padx=10, pady=(10, 6))
+        ttk.Button(toolbar, text="＋ 添加 PDF", command=self.add_files).pack(side="left")
+        ttk.Button(toolbar, text="添加文件夹", command=self.add_folder).pack(side="left", padx=6)
+        ttk.Button(toolbar, text="移除选中", command=self.remove_selected).pack(side="left")
+        ttk.Button(toolbar, text="清空", command=self.clear_files).pack(side="left", padx=6)
+        self.count_label = ttk.Label(toolbar, text="还没有文件", style="Muted.TLabel")
+        self.count_label.pack(side="right")
+
+        table_wrap = ttk.Frame(files_card)
+        table_wrap.grid(row=1, column=0, sticky="nsew", padx=10, pady=(0, 10))
+        table_wrap.columnconfigure(0, weight=1)
+        table_wrap.rowconfigure(0, weight=1)
+        self.table = ttk.Treeview(table_wrap, columns=("file", "status", "time", "out"),
+                                  show="headings", selectmode="extended")
+        self.table.heading("file", text="文件", anchor="w")
+        self.table.heading("status", text="状态", anchor="center")
+        self.table.heading("time", text="耗时", anchor="center")
+        self.table.heading("out", text="输出", anchor="w")
+        self.table.column("file", width=430, anchor="w")
+        self.table.column("status", width=90, anchor="center", stretch=False)
+        self.table.column("time", width=80, anchor="center", stretch=False)
+        self.table.column("out", width=220, anchor="w")
+        self.table.grid(row=0, column=0, sticky="nsew")
+        scroll = ttk.Scrollbar(table_wrap, orient="vertical", command=self.table.yview)
+        scroll.grid(row=0, column=1, sticky="ns")
+        self.table.configure(yscrollcommand=scroll.set)
+        self.table.tag_configure("ok", foreground=GOOD)
+        self.table.tag_configure("fail", foreground=BAD)
+        self.table.tag_configure("skip", foreground=WARN)
+        self.table.bind("<Double-1>", self._open_row)
+        self.table.bind("<Button-3>", self._row_menu)
+        self.empty_hint = tk.Label(self.table, text="把 PDF 拖到这里，或点“添加 PDF”",
+                                   bg=CARD, fg="#9aa3af", font=("Microsoft YaHei UI", 10))
+        self.empty_hint.place(relx=0.5, rely=0.45, anchor="center")
+
+        # 日志
+        log_card = self._card(page)
+        log_card.grid(row=3, column=0, sticky="ew", pady=(0, 10))
+        log_card.columnconfigure(0, weight=1)
+        self.log_text = tk.Text(log_card, height=7, bg="#0f172a", fg="#cbd5e1", bd=0,
+                                font=("Cascadia Mono", 8), padx=10, pady=8, wrap="none")
+        self.log_text.grid(row=0, column=0, sticky="ew")
+        log_scroll = ttk.Scrollbar(log_card, orient="vertical", command=self.log_text.yview)
+        log_scroll.grid(row=0, column=1, sticky="ns")
+        self.log_text.configure(yscrollcommand=log_scroll.set, state="disabled")
+
+        # 底部
+        bottom = ttk.Frame(page, style="Page.TFrame")
+        bottom.grid(row=4, column=0, sticky="ew")
+        bottom.columnconfigure(1, weight=1)
+        self.status_label = ttk.Label(bottom, text="就绪", style="Sub.TLabel")
+        self.status_label.grid(row=0, column=0, sticky="w", padx=(2, 12))
+        self.progress = ttk.Progressbar(bottom, mode="determinate", maximum=100)
+        self.progress.grid(row=0, column=1, sticky="ew", padx=(0, 12))
+        self.open_out_btn = ttk.Button(bottom, text="打开输出目录", command=self.open_output_dir)
+        self.open_out_btn.grid(row=0, column=2, padx=(0, 8))
+        self.cancel_btn = ttk.Button(bottom, text="取消", command=self.cancel, state="disabled")
+        self.cancel_btn.grid(row=0, column=3, padx=(0, 8))
+        self.start_btn = ttk.Button(bottom, text="开始转换", style="Accent.TButton",
+                                    command=self.start, state="disabled")
+        self.start_btn.grid(row=0, column=4)
+
+    # ------------------------------------------------------------- 状态
+    def _bind_drop(self) -> None:
+        if os.name != "nt":
+            return
+        self.root.update_idletasks()
+        try:
+            user32 = ctypes.WinDLL("user32", use_last_error=True)
+            user32.GetParent.argtypes = [ctypes.wintypes.HWND]
+            user32.GetParent.restype = ctypes.wintypes.HWND
+            hwnd = user32.GetParent(ctypes.wintypes.HWND(self.root.winfo_id()))
+            if not hwnd:
+                hwnd = self.root.winfo_id()
+            self._drop = DropInterceptor(int(hwnd), self._on_drop_paths)
+        except Exception:  # noqa: BLE001 - 拖放失败不影响其它功能
+            self._drop = None
+
+    def _on_drop_paths(self, paths: list[str]) -> None:
+        found: list[Path] = []
+        for raw in paths:
+            path = Path(raw)
+            if path.is_dir():
+                found.extend(sorted(path.rglob("*.pdf")))
+            elif path.suffix.lower() == ".pdf":
+                found.append(path)
+        if found:
+            self._add_paths(found)
+
+    # ------------------------------------------------------------- 引擎
+    def _check_engine_async(self) -> None:
+        if self.engine_checking:
+            return
+        self.engine_checking = True
+        threading.Thread(target=self._check_engine, daemon=True).start()
+
+    def _check_engine(self) -> None:
+        try:
+            engine = discover_engine(self.settings.get("engine_python", ""))
+        except Exception:  # noqa: BLE001
+            engine = None
+        self.queue.put(("engine", engine))
+
+    def _apply_engine(self, engine: Engine | None) -> None:
+        self.engine_checking = False
+        self.engine = engine
+        if engine:
+            self.engine_dot.configure(fg=GOOD)
+            self.engine_label.configure(text=f"引擎：{engine.label}", fg=MUTED)
+            self.settings["engine_python"] = str(engine.python)
+            save_settings(self.settings)
+        else:
+            self.engine_dot.configure(fg=BAD)
+            self.engine_label.configure(text="未找到 marker 引擎", fg=BAD)
+        self._refresh_start()
+
+    def _open_engine_dialog(self) -> None:
+        EngineDialog(self.root, self)
+
+    # ------------------------------------------------------------- 文件
+    def add_files(self) -> None:
+        paths = filedialog.askopenfilenames(
+            title="选择 PDF", filetypes=[("PDF 文件", "*.pdf")],
+            initialdir=self.settings.get("last_dir") or str(Path.home()),
+        )
+        if paths:
+            self._add_paths([Path(p) for p in paths])
+
+    def add_folder(self) -> None:
+        folder = filedialog.askdirectory(title="选择文件夹",
+                                         initialdir=self.settings.get("last_dir") or str(Path.home()))
+        if folder:
+            found = sorted(Path(folder).rglob("*.pdf"))
+            if found:
+                self._add_paths(found)
+            else:
+                messagebox.showinfo(APP_NAME, "这个文件夹里没有 PDF")
+
+    def _add_paths(self, paths: list[Path]) -> None:
+        if self.worker and self.worker.is_alive():
+            return
+        known = {str(p) for p in self.files}
+        added = 0
+        for path in paths:
+            if path.suffix.lower() != ".pdf" or str(path) in known:
+                continue
+            known.add(str(path))
+            self.files.append(path)
+            self.table.insert("", "end", iid=str(len(self.files) - 1),
+                              values=(path.name, "等待", "-", "-"))
+            added += 1
+        if added:
+            self.settings["last_dir"] = str(paths[0].parent)
+            self._refresh_count()
+
+    def _refresh_count(self) -> None:
+        count = len(self.files)
+        self.count_label.configure(text=f"共 {count} 个文件" if count else "还没有文件")
+        self.empty_hint.place_forget() if count else self.empty_hint.place(
+            relx=0.5, rely=0.45, anchor="center")
+        self._refresh_start()
+
+    def remove_selected(self) -> None:
+        if self.worker and self.worker.is_alive():
+            return
+        for item in self.table.selection():
+            index = int(item)
+            if 0 <= index < len(self.files):
+                self.files[index] = None  # type: ignore[assignment]
+            self.table.delete(item)
+        self.files = [p for p in self.files if p is not None]
+        self._rebuild_ids()
+        self._refresh_count()
+
+    def _rebuild_ids(self) -> None:
+        rows = [self.table.item(item, "values") for item in self.table.get_children()]
+        self.table.delete(*self.table.get_children())
+        self.outputs.clear()
+        for index, values in enumerate(rows):
+            self.table.insert("", "end", iid=str(index), values=values)
+
+    def clear_files(self) -> None:
+        if self.worker and self.worker.is_alive():
+            return
+        self.table.delete(*self.table.get_children())
+        self.files.clear()
+        self.outputs.clear()
+        self.progress["value"] = 0
+        self._refresh_count()
+
+    # ------------------------------------------------------------- 选项
+    def _sync_out_mode(self) -> None:
+        custom = self.out_mode.get() == "custom"
+        state = "normal" if custom else "disabled"
+        self.out_entry.configure(state=state)
+        self.browse_btn.configure(state=state)
+
+    def _choose_out_dir(self) -> None:
+        folder = filedialog.askdirectory(title="选择输出目录",
+                                         initialdir=self.out_entry.get() or str(Path.home()))
+        if folder:
+            self.out_mode.set("custom")
+            self._sync_out_mode()
+            self.out_entry.delete(0, "end")
+            self.out_entry.insert(0, folder)
+
+    def _out_root(self) -> Path | None:
+        if self.out_mode.get() != "custom":
+            return None
+        value = self.out_entry.get().strip()
+        return Path(value) if value else None
+
+    def _load_state(self) -> None:
+        self.out_mode.set("custom" if self.settings.get("out_mode") == "custom" else "source")
+        if self.settings.get("out_dir"):
+            self.out_entry.delete(0, "end")
+            self.out_entry.insert(0, self.settings["out_dir"])
+        self._sync_out_mode()
+        self.pages_entry.insert(0, self.settings.get("pages", ""))
+        mode = self.settings.get("mode", "fast")
+        labels = [label for label, value in MODE_CHOICES]
+        values = [value for _, value in MODE_CHOICES]
+        self.mode_combo.current(values.index(mode) if mode in values else 0)
+        self.extract_images.set(bool(self.settings.get("extract_images", True)))
+        self.fmt_md.set("md" in self.settings.get("formats", ["md", "html"]))
+        self.fmt_html.set("html" in self.settings.get("formats", ["md", "html"]))
+        overwrite = self.settings.get("overwrite", "rename")
+        self.overwrite_combo.current({"rename": 0, "overwrite": 1, "skip": 2}.get(overwrite, 0))
+        self._refresh_count()
+
+    def _save_state(self) -> None:
+        self.settings.update(
+            out_mode=self.out_mode.get(),
+            out_dir=self.out_entry.get().strip(),
+            pages=self.pages_entry.get().strip(),
+            mode=MODE_CHOICES[self.mode_combo.current()][1],
+            formats=[v for v, on in (("md", self.fmt_md.get()), ("html", self.fmt_html.get())) if on] or ["md"],
+            extract_images=self.extract_images.get(),
+            overwrite=["rename", "overwrite", "skip"][self.overwrite_combo.current()],
+            window=f"{self.root.winfo_width()}x{self.root.winfo_height()}",
+        )
+        save_settings(self.settings)
+
+    # ------------------------------------------------------------- 转换
+    def _refresh_start(self) -> None:
+        ready = bool(self.files) and self.engine is not None and not (
+            self.worker and self.worker.is_alive())
+        self.start_btn.configure(state="normal" if ready else "disabled")
+
+    def start(self) -> None:
+        if self.worker and self.worker.is_alive():
+            return
+        if not self.engine:
+            messagebox.showwarning(APP_NAME, "没有找到 marker 引擎，请先点“引擎设置”。")
+            return
+        if not self.files:
+            return
+        formats = [v for v, on in (("md", self.fmt_md.get()), ("html", self.fmt_html.get())) if on]
+        if not formats:
+            messagebox.showwarning(APP_NAME, "至少要选一种输出格式。")
+            return
+        try:
+            pages = pages_to_marker(parse_page_spec(self.pages_entry.get()))
+        except ValueError as exc:
+            messagebox.showwarning(APP_NAME, f"页码范围有问题：{exc}")
+            return
+        out_root = self._out_root()
+        self._save_state()
+        self.outputs.clear()
+        self.cancel_event.clear()
+        self.progress.configure(mode="indeterminate")
+        self.progress.start(12)
+        self.status_label.configure(text="准备中…")
+        self.start_btn.configure(state="disabled")
+        self.cancel_btn.configure(state="normal")
+        self._log_clear()
+        options = dict(
+            mode=MODE_CHOICES[self.mode_combo.current()][1],
+            pages=pages,
+            no_images=not self.extract_images.get(),
+            formats=formats,
+            out_root=out_root,
+            overwrite=["rename", "overwrite", "skip"][self.overwrite_combo.current()],
+            inline_images=False,
+        )
+        self.worker = threading.Thread(target=self._run_batch, args=(options,), daemon=True)
+        self.worker.start()
+
+    def cancel(self) -> None:
+        self.cancel_event.set()
+        job = self.current_job
+        if job:
+            job.cancel()
+        self.status_label.configure(text="正在取消…")
+        self.cancel_btn.configure(state="disabled")
+
+    def _run_batch(self, options: dict) -> None:
+        engine = self.engine
+        assert engine is not None
+        total = len(self.files)
+        done = 0
+        for index, source in enumerate(list(self.files)):
+            if self.cancel_event.is_set():
+                break
+            self.queue.put(("row", index, "转换中", "-", "-"))
+            out_root = options["out_root"] or source.parent
+            target = self._target_folder(out_root, source, options["overwrite"])
+            if target is None:
+                self.queue.put(("row", index, "跳过", "-", "已存在，跳过"))
+                continue
+
+            info = {"elapsed": 0.0}
+
+            def on_event(event: dict, index=index, info=info) -> None:
+                kind = event.get("event")
+                if kind == "progress":
+                    self.queue.put(("progress", index, event.get("desc", ""),
+                                    int(event.get("n", 0)), int(event.get("total", 0))))
+                elif kind == "status":
+                    self.queue.put(("status", event.get("message", "")))
+                elif kind == "done":
+                    info["elapsed"] = float(event.get("elapsed", 0) or 0)
+
+            def on_log(line: str) -> None:
+                self.queue.put(("log", line))
+
+            job = ConversionJob(
+                engine, source, out_root,
+                mode=options["mode"], pages=options["pages"],
+                no_images=options["no_images"],
+                on_event=on_event, on_log=on_log,
+            )
+            self.current_job = job
+            self.queue.put(("status", f"正在转换 {index + 1}/{total}：{source.name}"))
+            code = job.run()
+            self.current_job = None
+            if self.cancel_event.is_set():
+                self.queue.put(("row", index, "已取消", "-", "-"))
+                break
+            if code != 0 or job.error:
+                self.queue.put(("row", index, "失败", "-", job.error or "引擎异常"))
+                continue
+
+            folder = self._finalize_folder(job, out_root, source, target, options)
+            outputs = [p for p in folder.glob("*") if p.suffix.lower() in (".md", ".html")]
+            done += 1
+            self.queue.put(("done", index, folder, outputs, info["elapsed"]))
+        self.queue.put(("finished", done, total))
+
+    def _target_folder(self, out_root: Path, source: Path, overwrite: str) -> Path | None:
+        stem = source.stem
+        candidate = out_root / stem
+        if not candidate.exists():
+            return candidate
+        if overwrite == "skip":
+            return None
+        if overwrite == "overwrite":
+            return candidate
+        index = 2
+        while (out_root / f"{stem} ({index})").exists():
+            index += 1
+        return out_root / f"{stem} ({index})"
+
+    def _finalize_folder(self, job: ConversionJob, out_root: Path, source: Path,
+                         target: Path, options: dict) -> Path:
+        produced = job.outputs[0].parent if job.outputs else out_root / source.stem
+        if target is not None and produced != target and target.exists() is False:
+            try:
+                if target.parent != produced.parent:
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                produced.rename(target)
+                produced = target
+            except OSError:
+                pass
+        md_files = list(produced.glob("*.md"))
+        if "html" in options["formats"] and md_files:
+            md_path = md_files[0]
+            try:
+                text = md_path.read_text(encoding="utf-8", errors="replace")
+                html = render_html(
+                    text, title=source.stem, md_dir=produced,
+                    inline_images=options.get("inline_images", False),
+                    footer=f"由 PDF2MD + marker 转换 · 源文件：{source.name}",
+                )
+                (produced / f"{source.stem}.html").write_text(html, encoding="utf-8")
+            except OSError as exc:
+                self.queue.put(("log", f"HTML 生成失败：{exc}"))
+        return produced
+
+    # ------------------------------------------------------------- 队列
+    def _drain(self) -> None:
+        try:
+            while True:
+                item = self.queue.get_nowait()
+                self._handle(item)
+        except queue.Empty:
+            pass
+        self.root.after(80, self._drain)
+
+    def _handle(self, item: tuple) -> None:
+        kind = item[0]
+        if kind == "engine":
+            self._apply_engine(item[1])
+        elif kind == "row":
+            _, index, status, elapsed, out = item
+            if self.table.exists(str(index)):
+                tags = {"完成": ("ok",), "失败": ("fail",), "跳过": ("skip",)}.get(status, ())
+                self.table.item(str(index), values=(self.files[index].name, status, elapsed, out),
+                                tags=tags)
+        elif kind == "progress":
+            _, index, desc, n, total = item
+            if total:
+                self.progress.stop()
+                self.progress.configure(mode="determinate", maximum=total, value=n)
+                self.status_label.configure(text=f"{desc} {n}/{total}")
+        elif kind == "status":
+            self.status_label.configure(text=item[1])
+        elif kind == "log":
+            self._log_append(item[1])
+        elif kind == "done":
+            _, index, folder, outputs, elapsed = item
+            self.outputs[index] = outputs
+            label = "、".join(sorted({p.suffix.lstrip(".") for p in outputs})) or "完成"
+            if self.table.exists(str(index)):
+                self.table.item(str(index),
+                                values=(self.files[index].name, "完成",
+                                        human_duration(elapsed), label),
+                                tags=("ok",))
+            self.status_label.configure(text=f"完成：{folder.name}")
+        elif kind == "finished":
+            _, done, total = item
+            self.progress.stop()
+            self.progress.configure(mode="determinate", value=100 if done == total else 0)
+            self.start_btn.configure(state="normal")
+            self.cancel_btn.configure(state="disabled")
+            self.status_label.configure(text=f"结束：成功 {done}/{total}")
+            self._refresh_start()
+
+    # ------------------------------------------------------------- 日志
+    def _log_clear(self) -> None:
+        self.log_text.configure(state="normal")
+        self.log_text.delete("1.0", "end")
+        self.log_text.configure(state="disabled")
+
+    def _log_append(self, line: str) -> None:
+        self.log_text.configure(state="normal")
+        self.log_text.insert("end", line + "\n")
+        if int(self.log_text.index("end-1c").split(".")[0]) > 500:
+            self.log_text.delete("1.0", "50.0")
+        self.log_text.see("end")
+        self.log_text.configure(state="disabled")
+
+    # ------------------------------------------------------------- 交互
+    def _open_row(self, _event=None) -> None:
+        selection = self.table.selection()
+        if not selection:
+            return
+        index = int(selection[0])
+        outputs = self.outputs.get(index) or []
+        if outputs:
+            os.startfile(str(outputs[0]))  # type: ignore[attr-defined]
+            return
+        if 0 <= index < len(self.files):
+            os.startfile(str(self.files[index].parent))  # type: ignore[attr-defined]
+
+    def _row_menu(self, event) -> None:
+        row = self.table.identify_row(event.y)
+        if not row:
+            return
+        self.table.selection_set(row)
+        menu = tk.Menu(self.root, tearoff=0)
+        menu.add_command(label="打开输出", command=self._open_row)
+        menu.add_command(label="打开所在文件夹", command=lambda: self._open_folder(int(row)))
+        menu.add_separator()
+        menu.add_command(label="从列表移除", command=self.remove_selected)
+        menu.tk_popup(event.x_root, event.y_root)
+
+    def _open_folder(self, index: int) -> None:
+        outputs = self.outputs.get(index) or []
+        target = outputs[0].parent if outputs else (
+            self.files[index].parent if 0 <= index < len(self.files) else None)
+        if target:
+            os.startfile(str(target))  # type: ignore[attr-defined]
+
+    def open_output_dir(self) -> None:
+        root_dir = self._out_root()
+        if root_dir and root_dir.exists():
+            os.startfile(str(root_dir))  # type: ignore[attr-defined]
+            return
+        if self.outputs:
+            first = next(iter(self.outputs.values()), None)
+            if first:
+                os.startfile(str(first[0].parent))  # type: ignore[attr-defined]
+                return
+        if self.files:
+            os.startfile(str(self.files[0].parent))  # type: ignore[attr-defined]
+
+    def _on_close(self) -> None:
+        if self.worker and self.worker.is_alive():
+            if not messagebox.askyesno(APP_NAME, "还有文件在转换，确定退出吗？"):
+                return
+            self.cancel()
+        self._save_state()
+        if s := self.settings.get("window"):
+            try:
+                width, height = s.split("x")
+                self.settings["window"] = f"{width}x{height}"
+            except ValueError:
+                pass
+        self.root.destroy()
+
+    def selftest(self) -> int:
+        """打包后的自检：界面能建起来就返回 0。"""
+        self.root.update_idletasks()
+        self.root.update()
+        widgets = len(self.root.winfo_children())
+        width = self.root.winfo_width()
+        height = self.root.winfo_height()
+        print(f"selftest: widgets={widgets} size={width}x{height}", flush=True)
+        return 0
+
+
+class EngineDialog:
+    def __init__(self, parent: tk.Tk, app: PDF2MDApp) -> None:
+        self.app = app
+        self.top = tk.Toplevel(parent)
+        self.top.title("引擎设置")
+        self.top.configure(bg=CARD)
+        self.top.geometry("640x430")
+        self.top.transient(parent)
+        self.top.grab_set()
+        self.top.resizable(False, False)
+
+        wrap = tk.Frame(self.top, bg=CARD, padx=20, pady=16)
+        wrap.pack(fill="both", expand=True)
+
+        tk.Label(wrap, text="marker 引擎不随安装包分发，这里指定它的 Python 解释器。",
+                 bg=CARD, fg=TEXT, font=("Microsoft YaHei UI", 10, "bold"), anchor="w").pack(fill="x")
+        tk.Label(wrap, text="引擎和模型都放在它自己的环境里，不会改系统设置；第一次转换时模型会联网下载。",
+                 bg=CARD, fg=MUTED, font=("Microsoft YaHei UI", 8), anchor="w",
+                 wraplength=580, justify="left").pack(fill="x", pady=(4, 12))
+
+        row = tk.Frame(wrap, bg=CARD)
+        row.pack(fill="x")
+        self.entry = ttk.Entry(row)
+        self.entry.pack(side="left", fill="x", expand=True)
+        self.entry.insert(0, app.settings.get("engine_python", ""))
+        ttk.Button(row, text="浏览…", width=7, command=self._browse).pack(side="left", padx=(8, 0))
+        ttk.Button(row, text="检测", command=self._probe).pack(side="left", padx=(6, 0))
+
+        self.status = tk.Label(wrap, text="", bg=CARD, fg=MUTED, anchor="w",
+                               font=("Microsoft YaHei UI", 9))
+        self.status.pack(fill="x", pady=(10, 0))
+
+        tip = (
+            "没有引擎？在目标电脑上一键准备（需要联网，装到独立环境，不碰系统 Python）：\n"
+            "  uv venv \"%USERPROFILE%\\marker-env\" --python 3.12\n"
+            "  uv pip install --python \"%USERPROFILE%\\marker-env\\Scripts\\python.exe\" marker-pdf"
+        )
+        box = tk.Text(wrap, height=5, bg="#0f172a", fg="#cbd5e1", bd=0,
+                      font=("Cascadia Mono", 8), padx=10, pady=8, wrap="none")
+        box.pack(fill="x", pady=(14, 0))
+        box.insert("1.0", tip)
+        box.configure(state="disabled")
+
+        btns = tk.Frame(wrap, bg=CARD)
+        btns.pack(fill="x", pady=(14, 0))
+        ttk.Button(btns, text="自动安装引擎（需联网）", command=self._auto_install).pack(side="left")
+        ttk.Button(btns, text="关闭", command=self.top.destroy).pack(side="right")
+
+        self.log = tk.Text(wrap, height=4, bg="#f6f8fa", fg=TEXT, bd=1, relief="solid",
+                           font=("Microsoft YaHei UI", 8), padx=8, pady=6, wrap="word")
+        self.log.pack(fill="both", expand=True, pady=(12, 0))
+        self.log.configure(state="disabled")
+
+    def _log(self, text: str) -> None:
+        self.log.configure(state="normal")
+        self.log.insert("end", text.rstrip() + "\n")
+        self.log.see("end")
+        self.log.configure(state="disabled")
+
+    def _browse(self) -> None:
+        path = filedialog.askopenfilename(title="选择引擎的 python.exe",
+                                          filetypes=[("Python", "python.exe"), ("所有文件", "*.*")])
+        if path:
+            self.entry.delete(0, "end")
+            self.entry.insert(0, path)
+
+    def _probe(self) -> None:
+        python = self.entry.get().strip()
+        if not python:
+            self.status.configure(text="先填一个 python.exe 路径", fg=BAD)
+            return
+        self.status.configure(text="检测中…", fg=MUTED)
+
+        def work() -> None:
+            ok = probe_engine(python)
+            self.top.after(0, lambda: self._probe_done(ok, python))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _probe_done(self, ok: bool, python: str) -> None:
+        if ok:
+            self.status.configure(text="可用：这个解释器里有 marker", fg=GOOD)
+            self.app.settings["engine_python"] = python
+            save_settings(self.app.settings)
+            self.app.engine = Engine(python=Path(python), source="设置里指定")
+            self.app._apply_engine(self.app.engine)
+        else:
+            self.status.configure(text="不可用：这个解释器里没有 marker，或启动失败", fg=BAD)
+
+    def _auto_install(self) -> None:
+        uv = uv_path()
+        if not uv:
+            self._log("没有找到 uv。请先安装 uv（powershell -c \"irm https://astral.sh/uv/install.ps1 | iex\"），"
+                      "或按上面两条命令手动准备。")
+            return
+        target = data_dir() / "engine"
+        self._log(f"开始安装到 {target} …")
+        self.status.configure(text="安装中…", fg=MUTED)
+
+        def work() -> None:
+            ok = install_engine(uv, target, self._log)
+            self.top.after(0, lambda: self._install_done(ok, target))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _install_done(self, ok: bool, target: Path) -> None:
+        python = target / "Scripts" / "python.exe"
+        if ok and probe_engine(python):
+            self.status.configure(text="安装完成", fg=GOOD)
+            self.entry.delete(0, "end")
+            self.entry.insert(0, str(python))
+            self._probe_done(True, str(python))
+        else:
+            self.status.configure(text="安装失败，详情见下方日志", fg=BAD)
+
+
+def run() -> int:
+    root = tk.Tk()
+    app = PDF2MDApp(root)
+    root.mainloop()
+    return 0
+
+
+def selftest() -> int:
+    root = tk.Tk()
+    app = PDF2MDApp(root)
+    code = app.selftest()
+    root.destroy()
+    return code

@@ -1,0 +1,22 @@
+# 构建产物
+build/
+dist/
+*.spec
+installer/Output/
+installer/*.exe
+
+# 运行期临时文件
+.tmp/
+.pytest_cache/
+__pycache__/
+*.pyc
+.venv/
+.venv-build/
+*.log
+
+# 本地样本/输出
+samples/
+out/
+
+# 测试临时
+.tmp/

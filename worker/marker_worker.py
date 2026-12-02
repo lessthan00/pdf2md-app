@@ -1,0 +1,406 @@
+#!/usr/bin/env python
+"""PDF2MD 的转换 worker —— 在 marker 引擎环境里跑，一次进程转换一个文件。
+
+协议：stdout 只写 JSON 行（一行一个事件），stderr 是人看的日志。
+事件类型：
+    {"event": "status",   "message": str}
+    {"event": "progress", "desc": str, "n": int, "total": int}
+    {"event": "log",      "line": str}
+    {"event": "done",     "outputs": [str], "page_count": int, "elapsed": float}
+    {"event": "error",    "message": str}
+
+为什么自己抓 tqdm：marker 的版面/识别阶段进度条只走 stderr，Hugging Face 的
+模型下载也一样。这里用一层 stderr 代理把它解析成 progress 事件，界面就能显示
+"下载模型 45%" 这种真实进度，而不是干等。
+"""
+
+from __future__ import annotations
+
+import argparse
+import io
+import json
+import os
+import re
+import sys
+import time
+import traceback
+from pathlib import Path
+
+# ---------------------------------------------------------------- 协议输出
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+except (AttributeError, ValueError):  # pragma: no cover
+    pass
+_EMIT_STREAM = sys.stdout
+_REAL_STDERR = sys.stderr
+
+
+def emit(event: str, **fields) -> None:
+    payload = {"event": event}
+    payload.update(fields)
+    try:
+        _EMIT_STREAM.write(json.dumps(payload, ensure_ascii=False) + "\n")
+        _EMIT_STREAM.flush()
+    except (BrokenPipeError, ValueError):  # 父进程没了就安静退出
+        pass
+
+
+def log_line(text: str) -> None:
+    if text.strip():
+        emit("log", line=text)
+
+
+# ---------------------------------------------------------------- tqdm 代理
+_TQDM_RE = re.compile(
+    r"^\s*(?P<desc>[^:|]{0,70}?)\s*:\s*(?P<pct>\d{1,3})%\|[^|]*\|\s*"
+    r"(?P<num>[\d.,]+\s*[A-Za-z]*)\s*/\s*(?P<den>[\d.,]+\s*[A-Za-z]*)"
+)
+_BARE_TQDM_RE = re.compile(r"^\s*(?P<pct>\d{1,3})%\|[^|]*\|")
+
+_DESC_ZH = {
+    "fetching": "下载模型",
+    "downloading": "下载模型",
+    "download": "下载模型",
+    "processing documents": "处理文档",
+    "layout": "版面分析",
+    "layout detection": "版面分析",
+    "detect": "版面分析",
+    "ocr": "识别文字",
+    "recognition": "识别文字",
+    "text recognition": "识别文字",
+    "table": "处理表格",
+    "table recognition": "处理表格",
+    "equation": "处理公式",
+    "math": "处理公式",
+    "reading order": "分析阅读顺序",
+}
+
+
+def _zh(desc: str) -> str:
+    key = (desc or "").strip().lower()
+    if key in _DESC_ZH:
+        return _DESC_ZH[key]
+    for token, value in _DESC_ZH.items():
+        if token and token in key:
+            return value
+    return "处理中" if not desc else desc.strip()[:24]
+
+
+def _to_number(raw: str) -> float | None:
+    text = raw.strip().replace(",", "")
+    match = re.match(r"^([\d.]+)\s*([KMGT]?)$", text, re.I)
+    if not match:
+        return None
+    try:
+        value = float(match.group(1))
+    except ValueError:
+        return None
+    scale = {"": 1, "K": 1e3, "M": 1e6, "G": 1e9, "T": 1e12}
+    return value * scale.get(match.group(2).upper(), 1)
+
+
+class StderrProxy(io.TextIOBase):
+    """把 stderr 里的 tqdm 进度解析成事件，其余内容原样转给真正的 stderr。"""
+
+    def __init__(self, real: io.TextIOBase) -> None:
+        self._real = real
+        self._buffer = ""
+        self._last_pct: dict[str, int] = {}
+
+    @property
+    def encoding(self) -> str:  # type: ignore[override]
+        return "utf-8"
+
+    def isatty(self) -> bool:
+        return True
+
+    def writable(self) -> bool:
+        return True
+
+    def flush(self) -> None:
+        if self._buffer:
+            self._emit_line(self._buffer)
+            self._buffer = ""
+        try:
+            self._real.flush()
+        except (OSError, ValueError):
+            pass
+
+    def write(self, text: str) -> int:  # type: ignore[override]
+        if not text:
+            return 0
+        self._buffer += text
+        while True:
+            match = re.search(r"[\r\n]", self._buffer)
+            if not match:
+                break
+            line = self._buffer[: match.start()]
+            self._buffer = self._buffer[match.end():]
+            self._emit_line(line)
+        return len(text)
+
+    def _emit_line(self, line: str) -> None:
+        stripped = line.strip()
+        if not stripped:
+            return
+        match = _TQDM_RE.match(stripped)
+        if match:
+            desc = _zh(match.group("desc"))
+            num, den = _to_number(match.group("num")), _to_number(match.group("den"))
+            if num is not None and den and den > 0 and den < 100000:
+                emit("progress", desc=desc, n=int(num), total=int(den))
+                return
+            pct = int(match.group("pct"))
+            if self._last_pct.get(desc) != pct:
+                self._last_pct[desc] = pct
+                emit("progress", desc=desc, n=pct, total=100)
+            return
+        bare = _BARE_TQDM_RE.match(stripped)
+        if bare:
+            pct = int(bare.group("pct"))
+            desc = "处理中"
+            if self._last_pct.get(desc) != pct:
+                self._last_pct[desc] = pct
+                emit("progress", desc=desc, n=pct, total=100)
+            return
+        # 不是进度条：当普通日志
+        try:
+            self._real.write(line.rstrip() + "\n")
+            self._real.flush()
+        except (OSError, ValueError):
+            pass
+
+
+# ---------------------------------------------------------------- 进度包装
+_NAMES = {
+    "TextProcessor": "整理文字",
+    "TableProcessor": "处理表格",
+    "EquationProcessor": "处理公式",
+    "ListProcessor": "整理列表",
+    "SectionHeaderProcessor": "识别标题层级",
+    "FootnoteProcessor": "处理脚注",
+    "PageHeaderProcessor": "去页眉页脚",
+    "IgnoreTextProcessor": "过滤干扰文字",
+    "ReferenceProcessor": "整理引用",
+    "BlockquoteProcessor": "处理引用块",
+    "CodeProcessor": "处理代码块",
+    "LineNumbersProcessor": "处理行号",
+    "DocumentTOCProcessor": "处理目录",
+    "LineMergeProcessor": "合并行",
+    "BlockRelabelProcessor": "重标区块",
+    "MarginaliaProcessor": "处理页边注",
+    "BlankPageProcessor": "处理空白页",
+    "DebugProcessor": "调试输出",
+}
+
+
+def _label(processor: object) -> str:
+    name = type(processor).__name__
+    if name in _NAMES:
+        return _NAMES[name]
+    return name.replace("Processor", "") or "处理"
+
+
+class _Step:
+    """把 marker 的 processor 包一层，跑之前报一次真实进度。"""
+
+    __slots__ = ("_inner", "_index", "_total", "_desc")
+
+    def __init__(self, inner, index: int, total: int) -> None:
+        self._inner = inner
+        self._index = index
+        self._total = total
+        self._desc = _label(inner)
+
+    def __call__(self, document):
+        emit("progress", desc=self._desc, n=self._index + 1, total=self._total)
+        return self._inner(document)
+
+
+# ---------------------------------------------------------------- 主流程
+def _page_count(pdf_path: Path) -> int:
+    try:
+        import pypdfium2 as pdfium  # marker 依赖，顺手用
+
+        document = pdfium.PdfDocument(str(pdf_path))
+        try:
+            return len(document)
+        finally:
+            document.close()
+    except Exception:  # noqa: BLE001 - 数不出来不影响转换
+        return 0
+
+
+def _ensure_models() -> None:
+    """fast / no_ocr 用的是 Indra ONNX 模型，缺了就在这一步下载（带进度）。"""
+    emit("status", message="检查 OCR 模型（首次使用会联网下载）")
+    try:
+        import indra_ocr.models as indra_models
+
+        path = indra_models.model_dir()
+        log_line(f"Indra 模型：{path}")
+    except Exception as exc:  # noqa: BLE001
+        log_line(f"模型检查没成功（转换时还会再试一次）：{exc}")
+
+
+def convert(source: Path, out_dir: Path, args: argparse.Namespace) -> int:
+    started = time.time()
+    total_pages = _page_count(source)
+    if total_pages:
+        emit("status", message=f"PDF 共 {total_pages} 页")
+
+    pages: list[int] = []
+    if args.pages:
+        pages = [int(p) for p in args.pages.split(",") if p.strip()]
+
+    mode = args.mode
+    if mode not in ("no_ocr", "fast", "indra", "balanced", "vllm", "surya", "accurate"):
+        mode = "fast"
+
+    load_indra = mode not in ("vllm", "surya", "accurate")
+    no_server = mode in ("no_ocr", "fast", "indra")
+    if mode in ("balanced", "vllm"):
+        if not _find_llama_server():
+            log_line("提示：精准/均衡模式需要 llama-server，当前环境没找到；"
+                     "如果转换失败，改用“快速”或“无 OCR”模式。")
+
+    _ensure_models()
+
+    emit("status", message="加载 marker 引擎")
+    from marker.config.parser import ConfigParser
+    from marker.models import create_model_dict
+    from marker.output import save_output
+
+    kwargs: dict = {
+        "mode": mode,
+        "output_format": "markdown",
+        "output_dir": str(out_dir),
+    }
+    if pages:
+        kwargs["page_range"] = ",".join(str(p) for p in pages)
+    if args.no_images:
+        kwargs["disable_image_extraction"] = True
+    if args.keep_headers:
+        kwargs["keep_headers_footers"] = True
+
+    config_parser = ConfigParser(kwargs)
+    config = config_parser.generate_config_dict()
+
+    artifacts = create_model_dict(load_indra=load_indra, no_server=no_server)
+    emit("status", message="模型已就绪，开始解析页面")
+
+    converter_cls = config_parser.get_converter_cls()
+    converter = converter_cls(
+        config=config,
+        artifact_dict=artifacts,
+        processor_list=config_parser.get_processors(),
+        renderer=config_parser.get_renderer(),
+        llm_service=config_parser.get_llm_service(),
+    )
+
+    steps = list(getattr(converter, "processor_list", []) or [])
+    # LLM 系列处理器在没开 use_llm 时是空转，不给它们占进度条
+    tickable = [processor for processor in steps if not type(processor).__name__.startswith("LLM")]
+    total_steps = len(tickable) + 1
+    if steps:
+        wrapped, index = [], 0
+        for processor in steps:
+            if type(processor).__name__.startswith("LLM"):
+                wrapped.append(processor)
+            else:
+                wrapped.append(_Step(processor, index, total_steps))
+                index += 1
+        converter.processor_list = wrapped
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    rendered = converter(str(source))
+    emit("progress", desc="生成 Markdown", n=total_steps, total=total_steps)
+
+    stem = source.stem
+    save_output(rendered, str(out_dir), stem)
+
+    outputs = [out_dir / f"{stem}.{ext}" for ext in ("md", "html", "json")]
+    outputs = [str(p) for p in outputs if p.exists()]
+    if not outputs:
+        outputs = [str(p) for p in sorted(out_dir.glob("*.md"))]
+
+    elapsed = round(time.time() - started, 1)
+    log_line(f"完成：{stem}（{elapsed}s）")
+    emit(
+        "done",
+        outputs=outputs,
+        page_count=int(getattr(converter, "page_count", 0) or total_pages or 0),
+        elapsed=elapsed,
+    )
+    return 0
+
+
+def _find_llama_server() -> str | None:
+    import shutil
+
+    return shutil.which("llama-server")
+
+
+def check_engine() -> int:
+    """--check：只验证引擎能起来，不转换。"""
+    try:
+        import importlib.metadata as metadata
+
+        import marker  # noqa: F401
+    except Exception as exc:  # noqa: BLE001
+        emit("log", line=f"导入 marker 失败：{exc}")
+        emit("error", message=f"这个解释器里没有可用的 marker：{exc}")
+        return 2
+    try:
+        version = metadata.version("marker-pdf")
+    except Exception:  # noqa: BLE001
+        version = "unknown"
+    emit("status", message=f"marker-pdf {version} 可用")
+    emit("done", outputs=[], page_count=0, elapsed=0.0)
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="PDF2MD marker worker")
+    parser.add_argument("--source", help="要转换的 PDF")
+    parser.add_argument("--out-dir", help="输出目录（已存在）")
+    parser.add_argument("--mode", default="fast", help="fast / no_ocr / balanced")
+    parser.add_argument("--pages", default="", help="逗号分隔的 0 基页码")
+    parser.add_argument("--no-images", action="store_true", help="不提取图片")
+    parser.add_argument("--keep-headers", action="store_true", help="保留页眉页脚")
+    parser.add_argument("--check", action="store_true", help="只检查引擎")
+    args = parser.parse_args(argv)
+
+    # 之后所有 print 都进 stderr，stdout 留给协议
+    sys.stdout = sys.stderr
+    sys.stderr = StderrProxy(_REAL_STDERR)
+
+    if args.check:
+        return check_engine()
+
+    if not args.source or not args.out_dir:
+        emit("error", message="缺少 --source 或 --out-dir")
+        return 2
+
+    source = Path(args.source).expanduser()
+    out_dir = Path(args.out_dir).expanduser()
+    if not source.is_file():
+        emit("error", message=f"文件不存在：{source}")
+        return 2
+
+    try:
+        return convert(source, out_dir, args)
+    except KeyboardInterrupt:  # pragma: no cover
+        emit("error", message="已取消")
+        return 130
+    except Exception as exc:  # noqa: BLE001 - 边界必须兜住，界面才知道发生了什么
+        detail = traceback.format_exc()
+        for line in detail.strip().splitlines()[-6:]:
+            log_line(line)
+        message = f"{type(exc).__name__}: {exc}"
+        emit("error", message=message.strip()[:500] or "转换失败")
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
