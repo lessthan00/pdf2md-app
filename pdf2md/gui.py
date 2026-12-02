@@ -515,10 +515,12 @@ class PDF2MDApp:
 
     def _load_state(self) -> None:
         self.out_mode.set("custom" if self.settings.get("out_mode") == "custom" else "source")
+        # 先切到可编辑状态再写：ttk.Entry 在 disabled 时会静默忽略 insert，
+        # 之前就是先写后切导致"指定目录"启动后丢了。
+        self._sync_out_mode()
         if self.settings.get("out_dir"):
             self.out_entry.delete(0, "end")
             self.out_entry.insert(0, self.settings["out_dir"])
-        self._sync_out_mode()
         self.pages_entry.insert(0, self.settings.get("pages", ""))
         mode = self.settings.get("mode", "fast")
         labels = [label for label, value in MODE_CHOICES]
