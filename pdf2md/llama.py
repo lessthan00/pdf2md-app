@@ -24,7 +24,7 @@ import zipfile
 from pathlib import Path
 from typing import Callable
 
-from .engine import CREATE_NO_WINDOW
+from .engine import CREATE_NO_WINDOW, find_llama_server
 from .settings import llama_dir, model_dir
 
 LogCallback = Callable[[str], None]
@@ -216,6 +216,11 @@ def install_llama_server(target: Path | None = None,
         if version:
             log(f"已经有可用的 llama-server（{version}）：{present}")
             return present
+    # 用户自己装过（比如 CUDA 版）就用他那份，别再下一份 CPU 版
+    existing = find_llama_server()
+    if existing and probe_llama_server(existing):
+        log(f"使用已有的 llama-server：{existing}")
+        return existing
 
     try:
         destination.parent.mkdir(parents=True, exist_ok=True)

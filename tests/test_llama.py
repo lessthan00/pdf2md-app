@@ -137,6 +137,20 @@ def test_install_skips_when_already_present(tmp_path, monkeypatch):
     assert install_llama_server(target) == target / "llama-server.exe"
 
 
+def test_install_reuses_external_llama_server(tmp_path, monkeypatch):
+    """用户自己装了 CUDA 版就用他那份，不重复下一份 CPU 版。"""
+    external = tmp_path / "ext" / "llama-server.exe"
+    external.parent.mkdir()
+    external.write_bytes(b"MZ")
+    monkeypatch.setattr(llama_module, "find_llama_server", lambda configured=None: external)
+
+    def fail(*args, **kwargs):
+        raise AssertionError("已有可用的，不该再下载")
+
+    monkeypatch.setattr(llama_module, "_open", fail)
+    assert install_llama_server(tmp_path / "bin") == external
+
+
 def test_install_prefers_cpu_asset_and_ignores_cuda(tmp_path, monkeypatch):
     fake_network(monkeypatch, files={"cpu.zip": good_zip()},
                  api=release_payload())
