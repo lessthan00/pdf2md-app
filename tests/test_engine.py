@@ -268,6 +268,32 @@ def test_engine_env_injects_llama_binary(tmp_path):
     assert env["LLAMA_CPP_BINARY"] == str(exe)
 
 
+def test_engine_env_pins_llamacpp_backend(tmp_path, monkeypatch):
+    """NVIDIA 机器上 surya 默认去起 vllm 容器（会失败降级），有 llama-server 就钉成 llamacpp。"""
+    exe = _fake_llama(tmp_path)
+    monkeypatch.delenv("SURYA_INFERENCE_BACKEND", raising=False)
+    assert engine_env(str(exe))["SURYA_INFERENCE_BACKEND"] == "llamacpp"
+
+
+def test_engine_env_respects_explicit_backend(tmp_path, monkeypatch):
+    exe = _fake_llama(tmp_path)
+    monkeypatch.setenv("SURYA_INFERENCE_BACKEND", "vllm")
+    assert engine_env(str(exe))["SURYA_INFERENCE_BACKEND"] == "vllm"
+
+
+def test_engine_env_points_to_local_models(tmp_path, monkeypatch):
+    """模型下好后就别让 surya 再连 Hugging Face（国内常连不上）。"""
+    exe = _fake_llama(tmp_path)
+    model = tmp_path / "surya-2.5.gguf"
+    mmproj = tmp_path / "surya-2.5-mmproj.gguf"
+    model.write_bytes(b"GGUF")
+    mmproj.write_bytes(b"GGUF")
+    monkeypatch.setattr(engine_module, "surya_model_files", lambda: (model, mmproj))
+    env = engine_env(str(exe))
+    assert env["SURYA_GGUF_LOCAL_MODEL_PATH"] == str(model)
+    assert env["SURYA_GGUF_LOCAL_MMPROJ_PATH"] == str(mmproj)
+
+
 def test_engine_env_without_llama_keeps_env_clean(monkeypatch):
     monkeypatch.delenv("LLAMA_CPP_BINARY", raising=False)
     monkeypatch.setattr(engine_module, "configured_llama_server", lambda settings=None: None)

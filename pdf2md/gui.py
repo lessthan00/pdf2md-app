@@ -17,7 +17,7 @@ from .engine import (ConversionJob, Engine, discover_engine, find_llama_server,
                      install_engine, mode_needs_llama, probe_engine,
                      resolve_llama_path, smoke_engine, uv_path)
 from .md2html import render_html
-from .llama import install_llama_server
+from .llama import install_balanced_stack
 from . import runlog
 from .settings import data_dir, engine_dir, load_settings, log_dir, log_file, save_settings
 from .text import human_duration, human_size, pages_to_marker, parse_page_spec
@@ -482,7 +482,7 @@ class PDF2MDApp:
             if mode_needs_llama(mode) and self.llama_server is None:
                 self.llama_hint.configure(
                     text=("⚠ 均衡/精准模式需要 llama-server：当前没找到。"
-                          "到“引擎设置”里点“一键安装 llama-server”（约 25 MB，自动下载解压）；"
+                          "到“引擎设置”里点“一键安装”（llama-server + 模型，约 1.4 GB，自动换镜像）；"
                           "模型在转换时再下（约 2–3 GB）。也可以改用“快速”/“无 OCR”模式。"))
                 self.llama_hint.grid()
             else:
@@ -510,7 +510,7 @@ class PDF2MDApp:
                 if messagebox.askyesno(
                         APP_NAME,
                         "“均衡/精准”模式需要 llama-server，当前没有找到。\n\n"
-                        "“引擎设置”里可以一键安装（联网约 25 MB），装完就能用。"
+                        "“引擎设置”里可以一键安装 llama-server 和模型（约 1.4 GB），装完就能用。"
                         "不想装的话可以继续用“快速”模式。\n\n现在打开“引擎设置”吗？"):
                     self._open_engine_dialog()
                 self._revert_mode()
@@ -1056,7 +1056,7 @@ class EngineDialog:
         llama_btns = tk.Frame(wrap, bg=CARD)
         llama_btns.pack(fill="x", pady=(2, 2))
         self.llama_install_btn = tk.Button(
-            llama_btns, text="⬇ 一键安装 llama-server（联网约 25 MB）",
+            llama_btns, text="⬇ 一键安装（llama-server + 模型，约 1.4 GB）",
             command=self._auto_llama, bg=LLAMA_INSTALL, fg="white",
             activebackground=LLAMA_INSTALL_HOVER, activeforeground="white",
             relief="flat", bd=0, cursor="hand2",
@@ -1256,7 +1256,7 @@ class EngineDialog:
             self.llama_status.configure(text=f"已找到：{found}", fg=GOOD)
         else:
             self.llama_status.configure(
-                text=("未找到。点上面的“一键安装”自动下载解压（约 25 MB）；"
+                text=("未找到。点上面的“一键安装”自动装 llama-server 和模型（约 1.4 GB）；"
                       "均衡/精准模式会失败，只差这个的话可以先用“快速”模式。"
                       "也可以手动下载：https://github.com/ggml-org/llama.cpp/releases"
                       "（填 llama-server.exe 路径或它所在目录）"),
@@ -1310,15 +1310,17 @@ class EngineDialog:
 
         def work() -> None:
             exe: Path | None = None
+            models_ok = False
             try:
-                exe = install_llama_server(None, self._log, self._on_progress)
+                exe, models_ok = install_balanced_stack(
+                    None, None, self._log, self._on_progress)
             except Exception as exc:  # noqa: BLE001 - 界面不能被下载异常带走
                 self._log(f"安装异常：{type(exc).__name__}: {exc}")
-            self._call_soon(lambda: self._llama_done(exe))
+            self._call_soon(lambda: self._llama_done(exe, models_ok))
 
         threading.Thread(target=work, daemon=True).start()
 
-    def _llama_done(self, exe: Path | None) -> None:
+    def _llama_done(self, exe: Path | None, models_ok: bool = True) -> None:
         self._installing = False
         try:
             self.progress.stop()
@@ -1335,7 +1337,12 @@ class EngineDialog:
         self.llama_entry.insert(0, str(exe))
         self._save_llama(str(exe))
         self.app.llama_server = exe
-        self.status.configure(text=f"llama-server 已就绪：{exe}", fg=GOOD)
+        if models_ok:
+            self.status.configure(text=f"llama-server + 模型已就绪：{exe}", fg=GOOD)
+        else:
+            self.status.configure(
+                text="llama-server 装好了，但模型没下完（详情见日志）；可重试或先用快速模式",
+                fg=WARN)
         self.app._after_engine_dialog()
 
 

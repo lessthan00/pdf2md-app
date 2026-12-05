@@ -119,6 +119,12 @@ uv.exe 下载完要过三关：大小 ≥ 1 MB、文件头是 `MZ`（PE）、能
 找到之后：GUI 在起 worker 时把它写进子进程环境 `LLAMA_CPP_BINARY`（`engine_env()`），
 worker 也自己再查一遍（直接跑 worker 时可用）；`--llama-check` 打印同一个结果。
 
+**后端必须钉住**：surya 不指定后端时按“有 NVIDIA 显卡 → `vllm`（用 docker/podman
+起容器）”选。没装/没启动 Podman 就会 `Surya inference server unavailable (podman run
+failed…)`，然后 marker 降级成 Indra 全页 OCR——用户以为均衡模式在跑，其实没跑。
+所以找到 llama-server 时 `engine_env()` 会 `setdefault(SURYA_INFERENCE_BACKEND,
+"llamacpp")`（用户显式设了 vllm 等就保留），worker 里也做同样处理。
+
 没找到时有两层提示：选“均衡/精准”模式时弹窗并退回原模式；转换日志里再写一次
 “需要 llama-server，失败就改用快速/无 OCR”。装了外部推理服务的话，设
 `SURYA_INFERENCE_URL` 可以不装 llama-server（worker 会跳过二进制检查）。
@@ -151,6 +157,19 @@ GitHub API 查 release（llama.cpp 的二进制在 nightly prerelease 里，
 * 下载到的 exe 必须真的能跑（`--version` 成功）才落盘，避免把被网关替换的
   文件当成功。
 
+模型也一起下（同一按钮）：
+
+```
+surya-2.5.gguf（1.13 GB）+ surya-2.5-mmproj.gguf（198 MB）
+  → 先探 huggingface.co / hf-mirror.com 哪个通，再按顺序回落下
+  → .part 文件 + Range 断点续传（1.1 GB 重下太亏）
+  → 120 秒内不到剩余量的 2% 判“太慢”，换下一个源
+  → 校验 GGUF 头（前 4 字节）和最小体积，放 data/models
+```
+
+转换时 `engine_env()` 把 `SURYA_GGUF_LOCAL_MODEL_PATH` /
+`SURYA_GGUF_LOCAL_MMPROJ_PATH` 指过去，surya 直接用本地文件，不再连 Hugging Face。
+
 装完路径直接写进设置；`find_llama_server` 本来就会找 `data/bin`，所以下次启动
 不用再配。
 
@@ -160,7 +179,7 @@ GitHub API 查 release（llama.cpp 的二进制在 nightly prerelease 里，
 | --- | --- | --- |
 | `no_ocr` | 无（只读 PDF 文字层） | — |
 | `fast` / `indra` | `datalab-to/indra-ocr`（约 110 MB，ONNX） | `indra_ocr.models.model_dir()` 触发下载 |
-| `balanced` / `vllm` | `datalab-to/surya-ocr-2.5`（GGUF，2–3 GB）+ llama-server | surya 推理后端按需启动；llama-server 路径由上面的发现链提供 |
+| `balanced` / `vllm` | `datalab-to/surya-ocr-2.5-gguf`（surya-2.5.gguf 1.13 GB + mmproj 198 MB）+ llama-server | 一键装好；surya 通过 `SURYA_GGUF_LOCAL_*` 直接用本地文件 |
 
 worker 在转换前调用一次 `model_dir()`：已缓存就秒回（`local_files_only`），
 没缓存才联网，下载进度靠 HF 的 tqdm 自动上报。
@@ -191,4 +210,5 @@ worker 在转换前调用一次 `model_dir()`：已缓存就秒回（`local_file
 | 转换失败 + `ModelError` | 首次下载模型失败（断网） | 日志里给出仓库名和网络提示 |
 | 失败 + `llama-server binary not found` | 均衡模式缺 llama-server | 选模式时就拦住并提示；日志里给出路径填法 |
 | llama-server 下载断流/太慢 | 公司网络拦 GitHub | 自动换镜像；仍失败则日志说明原因，快速模式不受影响 |
+| 模型下载被墙/断流 | Hugging Face 在国内不稳定 | 自动换 hf-mirror；.part 续传；仍失败日志说明 |
 | 取消后“已取消” | 进程被杀 | 输出目录可能残留半成品，可手动删 |

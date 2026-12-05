@@ -15,15 +15,16 @@ marker-pdf（约 500 MB）。模型等第一次转换时才下载。
 
 | 东西 | 在哪 | 多大 |
 | --- | --- | --- |
-| GUI 安装包 | `dist/PDF2MD-Setup-2.1.3.exe` | **9.0 MB** |
-| 便携包 | `dist/PDF2MD-2.1.3-portable.zip` | 12.2 MB |
+| GUI 安装包 | `dist/PDF2MD-Setup-2.1.4.exe` | **9.0 MB** |
+| 便携包 | `dist/PDF2MD-2.1.4-portable.zip` | 12.2 MB |
 | 安装后占盘 | `%LOCALAPPDATA%\Programs\PDF2MD` | 35 MB |
 | uv（自下载） | `%LOCALAPPDATA%\PDF2MD\bin\uv.exe` | 16 MB |
 | llama-server（均衡/精准，一键装） | `%LOCALAPPDATA%\PDF2MD\bin` | 下载 24 MB / 解压约 60 MB |
+| Surya GGUF 模型（一键装） | `%LOCALAPPDATA%\PDF2MD\models` | 1.13 GB + 198 MB |
 | Python 3.12（本机没有才装） | uv 的 python 目录 | 30 MB |
 | marker 环境 | `%LOCALAPPDATA%\PDF2MD\engine` | 约 0.5 GB |
 | 识别模型（快速模式） | `~/.cache/huggingface` | 约 110 MB（首次转换下载） |
-| 识别模型（均衡/精准） | 同上 + llama-server | 约 2–3 GB（按需，未内置） |
+| 识别模型（均衡/精准） | `%LOCALAPPDATA%\PDF2MD\models` | 约 1.4 GB（一键装） |
 
 ## 为什么能这么小
 
@@ -56,7 +57,7 @@ pdf2md-app/
 ├─ packaging/             launcher.py、图标、版本信息、快速上手
 ├─ installer/pdf2md.nsi   NSIS 安装包脚本
 ├─ scripts/               build.py（打包）、make_icon.py（生成图标）
-├─ tests/                 pytest：132 个用例
+├─ tests/                 pytest：142 个用例
 └─ docs/                  ARCHITECTURE.md、VERIFY.md
 ```
 
@@ -73,11 +74,12 @@ pdf2md-app/
 * **换引擎目录**（磁盘不在 C 盘、或者系统盘快满时用）。目录不可写会给明确提示。
 * **继续准备**：检测到上次装到一半，按钮会变成“继续准备引擎”，已下好的部分不重来。
 * **清空重建**：复用旧引擎前会真的 `import marker` 冒烟；发现 1.x 旧版或导入失败，会提示重建。
-* **配 llama-server**（只有均衡/精准模式需要）：点“⬇ 一键安装 llama-server（联网约 25 MB）”，
-  程序自己查最新 release、下载 Windows CPU 包、解压、试跑 `llama-server --version`，
-  装到 `%LOCALAPPDATA%\PDF2MD\bin`，装完自动填好路径。下载走 GitHub，慢/断会自动换国内镜像；
-  也可以手动填 `llama-server.exe` 路径（填所在目录也认），或者设环境变量
-  `PDF2MD_LLAMA_SERVER` / 放进 `PATH`。没配时选“均衡/精准”会直接弹提示并退回原模式。
+* **一键装均衡模式**（llama-server + 模型）：点“⬇ 一键安装（llama-server + 模型，约 1.4 GB）”，
+  程序自己：查 llama.cpp 最新 release → 下载 Windows CPU 包（24 MB）→ 解压 → 试跑
+  `llama-server --version`；再下 Surya 的 GGUF（模型 1.13 GB + mmproj 198 MB，支持断点续传，
+  Hugging Face 连不上自动换 hf-mirror）。装到 `%LOCALAPPDATA%\PDF2MD\bin` 和 `models`，
+  装完自动配好，转换时不用再联网下模型。也可以手动填路径或用环境变量。
+  没配时选“均衡/精准”会直接弹提示并退回原模式。
 * **打开日志**：安装/转换的每一步（含耗时、用了哪个下载源）都写在
   `%LOCALAPPDATA%\PDF2MD\logs\` 里，反馈问题时直接发这个文件。
 
@@ -88,7 +90,7 @@ PDF2MD.exe --install-engine          :: 准备引擎（断点续装；失败会�
 PDF2MD.exe --install-engine --rebuild :: 清空引擎目录后重装
 PDF2MD.exe --engine-check            :: 看看引擎和 llama-server 在哪
 PDF2MD.exe --llama-check             :: 只看 llama-server（均衡/精准模式用）
-PDF2MD.exe --install-llama           :: 一键下载安装 llama-server（约 25 MB）
+PDF2MD.exe --install-llama           :: 一键装 llama-server + Surya 模型（约 1.4 GB）
 PDF2MD.exe --bootstrap-debug         :: 自举诊断（uv/Python 查找、目录可写性）
 PDF2MD.exe --convert "D:\a.pdf" "D:\b.pdf" --out D:\out --mode fast --pages 1-5
 ```
@@ -101,7 +103,7 @@ PDF2MD.exe --convert "D:\a.pdf" "D:\b.pdf" --out D:\out --mode fast --pages 1-5
 | --- | --- | --- | --- |
 | 快速（默认） | Indra ONNX 版面 + 行级 OCR | 绝大多数 PDF，纯 CPU | 首次下载约 110 MB 模型 |
 | 无 OCR | 只用 PDF 文字层 | 电子版、追求速度 | 扫描件没有字 |
-| 均衡 / 精准 | Surya VLM（llama-server） | 表格、公式、复杂中文排版 | 要装 llama-server、下 2–3 GB 模型 |
+| 均衡 / 精准 | Surya VLM（llama-server） | 表格、公式、复杂中文排版 | 一键装 llama-server + 约 1.4 GB 模型 |
 
 均衡/精准模式依赖外部 `llama-server`。“引擎设置”里点一下就能自动装好（约 25 MB），
 没装时选该模式会直接拦住并提示；“引擎设置”里也可以手动填路径（填目录也行）。
@@ -114,7 +116,7 @@ uv venv .venv-build --python 3.12
 uv pip install --python .venv-build/Scripts/python.exe pyinstaller pytest
 python scripts/make_icon.py                 # 生成 pdf2md.ico
 python scripts/build.py                     # onedir exe + NSIS 安装包
-python -m pytest -q                         # 132 passed
+python -m pytest -q                         # 142 passed
 ```
 
 默认打 **onedir**：onefile 每次启动都要把十几 MB 解压到 `%TEMP%`，在受限环境里
@@ -130,8 +132,8 @@ onedir 装进安装目录后启动更快，NSIS 用 LZMA 压一下体积和单�
 
 ## 已知限制
 
-* 均衡/精准模式的 llama-server 没打进安装包，但可以一键装（约 25 MB，自动换镜像）；
-  不装也能一直用快速模式。
+* 均衡/精准模式的 llama-server 和模型都没打进安装包，但可以一键装（约 1.4 GB，
+  多源+断点续传）；不装也能一直用快速模式。
 * HTML 里的公式用 MathJax CDN 渲染，离线时降级显示 TeX 原文。
 * 界面是中文，只测过 Windows 10/11 x64。
 * 拖放用 Win32 `WM_DROPFILES`，失败会自动禁用，不影响“添加 PDF”按钮。

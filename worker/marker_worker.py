@@ -268,7 +268,13 @@ def convert(source: Path, out_dir: Path, args: argparse.Namespace) -> int:
         if llama:
             # surya 在 import 时就固化 LLAMA_CPP_BINARY，必须赶在 import marker 之前写。
             os.environ.setdefault("LLAMA_CPP_BINARY", llama)
-            log_line(f"llama-server：{llama}")
+            # NVIDIA 机器上 surya 默认会去起 vllm 容器（podman/docker），没容器就失败降级；
+            # 有 llama-server 就明确用 llamacpp（用户自己设了后端则尊重用户）。
+            os.environ.setdefault("SURYA_INFERENCE_BACKEND", "llamacpp")
+            log_line(f"llama-server：{llama}（Surya 后端：llamacpp）")
+            local_model = os.environ.get("SURYA_GGUF_LOCAL_MODEL_PATH", "").strip()
+            if local_model:
+                log_line(f"模型：{local_model}")
         elif external_server:
             log_line(f"使用外部推理服务：{external_server}")
         else:

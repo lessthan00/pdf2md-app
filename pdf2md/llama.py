@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Callable
 
 from .engine import CREATE_NO_WINDOW
-from .settings import llama_dir
+from .settings import llama_dir, model_dir
 
 LogCallback = Callable[[str], None]
 ProgressCallback = Callable[[str, int, int], None]
@@ -283,3 +283,161 @@ def installed_llama_version() -> str | None:
         return marker.read_text(encoding="utf-8").strip() or None
     except OSError:
         return None
+
+
+# ---------------------------------------------------------------- Surya 模型
+#: 均衡/精准模式要的 GGUF（surya 自己的默认仓库）。
+MODEL_REPO = "datalab-to/surya-ocr-2.5-gguf"
+MODEL_FILES = ("surya-2.5.gguf", "surya-2.5-mmproj.gguf")
+#: 多个下载源：先试能连上的，再按顺序回落。国内 HF 常被墙，hf-mirror 一般能通。
+MODEL_BASES = ("https://huggingface.co", "https://hf-mirror.com")
+DISK_MODEL_BYTES = 2 * 1024 * 1024 * 1024
+MODEL_SIZE_HINT = "约 1.4 GB"
+
+
+def default_min_model_bytes() -> dict[str, int]:
+    return {
+        MODEL_FILES[0]: 300 * 1024 * 1024,   # 实际约 1.13 GB
+        MODEL_FILES[1]: 50 * 1024 * 1024,    # 实际约 198 MB
+    }
+
+
+MIN_MODEL_BYTES = default_min_model_bytes()
+
+
+def _gguf_ok(path: Path, minimum: int) -> bool:
+    try:
+        if path.stat().st_size < minimum:
+            return False
+        with open(path, "rb") as handle:
+            return handle.read(4) == b"GGUF"
+    except OSError:
+        return False
+
+
+def surya_model_paths(base: Path | None = None) -> tuple[Path, Path] | None:
+    """模型下齐了吗（界面/引擎/worker 共用）。"""
+    folder = Path(base) if base else model_dir()
+    model = folder / MODEL_FILES[0]
+    mmproj = folder / MODEL_FILES[1]
+    if _gguf_ok(model, MIN_MODEL_BYTES[MODEL_FILES[0]]) and \
+            _gguf_ok(mmproj, MIN_MODEL_BYTES[MODEL_FILES[1]]):
+        return model, mmproj
+    return None
+
+
+def _model_bases(log: LogCallback) -> list[str]:
+    """哪个源能连上就用它开头，其余按原顺序兜底。"""
+    for base in MODEL_BASES:
+        url = f"{base}/api/models/{MODEL_REPO}"
+        try:
+            _deadline(lambda url=url: _fetch_releases(url), 20, "探测模型源")
+        except (urllib.error.URLError, OSError, ValueError, LlamaError,
+                http.client.HTTPException) as exc:
+            log(f"模型源连不上（{base.split('//')[-1]}）：{exc}")
+            continue
+        return [base] + [item for item in MODEL_BASES if item != base]
+    return list(MODEL_BASES)
+
+
+def _download_model_file(base: str, name: str, part: Path, log: LogCallback,
+                         progress: ProgressCallback) -> int:
+    """带断点续传的下载（1.1 GB 重下太亏）。"""
+    start = part.stat().st_size if part.is_file() else 0
+    headers = {"User-Agent": USER_AGENT}
+    if start:
+        headers["Range"] = f"bytes={start}-"
+    url = f"{base}/{MODEL_REPO}/resolve/main/{name}?download=true"
+    with _open(urllib.request.Request(url, headers=headers), timeout=30) as response:
+        status = int(getattr(response, "status", 200) or 200)
+        if start and status != 206:  # 服务端不认 Range：从头来
+            start = 0
+            part.unlink(missing_ok=True)
+        total = start + int(response.headers.get("Content-Length") or 0)
+        got = start
+        started = time.monotonic()
+        with open(part, "ab" if start else "wb") as handle:
+            while True:
+                chunk = response.read(CHUNK)
+                if not chunk:
+                    break
+                handle.write(chunk)
+                got += len(chunk)
+                if total:
+                    progress(f"下载模型 {name}", int(got * 100 / total), 100)
+                    remaining = total - start
+                    if remaining > 0 and time.monotonic() - started > 120 \
+                            and got - start < remaining * 0.02:
+                        speed = (got - start) / (time.monotonic() - started) / 1024
+                        raise LlamaError(f"下载太慢（{speed:.0f} KB/s），换下一个源")
+    return got
+
+
+def install_surya_model(target: Path | None = None,
+                        on_log: LogCallback | None = None,
+                        on_progress: ProgressCallback | None = None) -> tuple[Path, Path] | None:
+    """下载 surya VLM 的 GGUF（模型 + mmproj），成功返回两个路径。"""
+    log = on_log or _noop_log
+    progress = on_progress or _noop_progress
+    folder = Path(target) if target else model_dir()
+
+    ready = surya_model_paths(folder)
+    if ready:
+        log(f"模型已存在：{ready[0].name} + {ready[1].name}")
+        return ready
+
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        log(f"模型目录不可写：{folder}（{exc}）")
+        return None
+    try:
+        free = shutil.disk_usage(folder).free
+        if free < DISK_MODEL_BYTES:
+            log(f"磁盘不够：模型要 {MODEL_SIZE_HINT}，只剩 {free / 1024 ** 3:.1f} GB")
+            return None
+    except OSError:
+        pass
+
+    log(f"下载 Surya 模型（{MODEL_SIZE_HINT}）")
+    bases = _model_bases(log)
+    for name in MODEL_FILES:
+        destination = folder / name
+        if _gguf_ok(destination, MIN_MODEL_BYTES[name]):
+            continue
+        part = folder / f"{name}.part"
+        done = False
+        for base in bases:
+            try:
+                log(f"下载 {name}（{base.split('//')[-1]}）")
+                _deadline(
+                    lambda base=base: _download_model_file(base, name, part, log, progress),
+                    3600, f"下载 {name}")
+                if not _gguf_ok(part, MIN_MODEL_BYTES[name]):
+                    raise LlamaError("文件校验失败（不是 GGUF 或太小）")
+                if destination.exists():
+                    destination.unlink()
+                part.replace(destination)
+                log(f"{name} 完成（{destination.stat().st_size / 1024 ** 3:.2f} GB）")
+                done = True
+                break
+            except (urllib.error.URLError, OSError, ValueError, LlamaError,
+                    http.client.HTTPException) as exc:
+                log(f"这个源不行（{base.split('//')[-1]}）：{exc}")
+        if not done:
+            return None
+
+    return surya_model_paths(folder)
+
+
+def install_balanced_stack(target: Path | None = None, model_target: Path | None = None,
+                           on_log: LogCallback | None = None,
+                           on_progress: ProgressCallback | None = None) -> tuple[Path | None, bool]:
+    """一键装齐均衡模式要的东西：llama-server + Surya 模型。
+
+    返回 (llama-server 路径或 None, 模型是否就绪)。
+    """
+    exe = install_llama_server(target, on_log, on_progress)
+    if not exe:
+        return None, False
+    return exe, install_surya_model(model_target, on_log, on_progress) is not None

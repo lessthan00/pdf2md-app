@@ -98,6 +98,20 @@ def llama_dir() -> Path:
     return data_dir() / "bin"
 
 
+def model_dir() -> Path:
+    """Surya VLM 的 GGUF 模型放哪（均衡/精准模式用）。"""
+    return data_dir() / "models"
+
+
+def surya_model_files() -> tuple[Path, Path] | None:
+    """本地有没有下好的 Surya 模型（只查存在性，完整性由 llama.py 校验）。"""
+    model = model_dir() / "surya-2.5.gguf"
+    mmproj = model_dir() / "surya-2.5-mmproj.gguf"
+    if model.is_file() and mmproj.is_file():
+        return model, mmproj
+    return None
+
+
 def log_dir() -> Path:
     path = data_dir() / "logs"
     try:

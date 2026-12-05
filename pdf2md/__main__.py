@@ -48,34 +48,38 @@ def _install_engine(target: str | None, fresh: bool = False) -> int:
 
 
 def _install_llama() -> int:
-    """下载并安装 llama-server（均衡/精准模式用），不需要界面。"""
+    """一键装齐均衡模式：llama-server + Surya 模型（不需要界面）。"""
     from . import runlog
-    from .llama import install_llama_server
-    from .settings import llama_dir, log_file
+    from .llama import install_balanced_stack
+    from .settings import llama_dir, log_file, model_dir
 
     runlog.configure(log_file("engine"))
-    dest = llama_dir()
-    print(f"目标目录：{dest}")
+    print(f"llama-server 目录：{llama_dir()}")
+    print(f"模型目录：{model_dir()}")
 
     def on_progress(stage: str, pct: int, total: int) -> None:
         if total:
             print(f"\r  {stage} {pct}%   ", end="", flush=True)
 
-    exe = install_llama_server(dest, on_log=lambda line: print(f"  {line}", flush=True),
-                               on_progress=on_progress)
+    exe, models_ok = install_balanced_stack(
+        on_log=lambda line: print(f"  {line}", flush=True), on_progress=on_progress)
     print()
     if exe:
         print(f"llama-server 已就绪：{exe}")
-        print("均衡/精准模式现在可用（模型会在第一次转换时下载，约 2–3 GB）。")
+    if exe and models_ok:
+        print("Surya 模型已就绪，均衡/精准模式可以直接用。")
         return 0
-    print("llama-server 安装失败，看上面的日志", file=sys.stderr)
+    if exe:
+        print("llama-server 好了，但模型没下完（看上面的日志，重跑会续传）。", file=sys.stderr)
+    else:
+        print("llama-server 安装失败，看上面的日志", file=sys.stderr)
     return 1
 
 
 def _llama_check(configured: str | None = None) -> int:
     """只看 llama-server（均衡/精准模式用），不碰引擎。"""
     from .engine import find_llama_server
-    from .llama import installed_llama_version
+    from .llama import installed_llama_version, surya_model_paths
 
     found = find_llama_server(configured)
     if found:
@@ -83,7 +87,13 @@ def _llama_check(configured: str | None = None) -> int:
         print(f"llama-server：{found}")
         if version:
             print(f"版本：{version}")
-        print("均衡/精准模式可用。")
+        models = surya_model_paths()
+        if models:
+            print(f"模型：{models[0]}")
+            print("均衡/精准模式可用。")
+        else:
+            print("模型：还没有（PDF2MD.exe --install-llama 会一起下载）")
+            print("llama-server 可用，转换时会尝试联网下模型。")
         return 0
     print("没有找到 llama-server（均衡/精准模式需要它；快速/无 OCR 模式不需要）。")
     print("  一键安装：PDF2MD.exe --install-llama（或在“引擎设置”里点“一键安装”）")

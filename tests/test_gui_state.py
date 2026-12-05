@@ -196,8 +196,8 @@ def test_one_click_installation_runs_in_background(isolated_settings, monkeypatc
     monkeypatch.setattr(gui_module, "probe_engine", lambda path: None)
     fake = tmp_path / "llama-server.exe"
     fake.write_bytes(b"MZ")
-    monkeypatch.setattr(gui_module, "install_llama_server",
-                        lambda target, log, progress: fake)
+    monkeypatch.setattr(gui_module, "install_balanced_stack",
+                        lambda target, model_target, log, progress: (fake, True))
 
     root = make_root()
     try:

@@ -10,7 +10,7 @@ PyInstaller 6.22.3，NSIS 3（`C:\Program Files (x86)\NSIS`），
 $ .venv-build\Scripts\python.exe -m pytest -q
 ........................................................................ [ 54%]
 ...........................................................              [100%]
-132 passed in 5.43s
+142 passed in 9.28s
 ```
 
 覆盖：引擎自举（uv 选择/下载解压/平台 wheel 选择、Python 优先用系统/缺了就装、
@@ -66,9 +66,9 @@ real 0m9.6s
 ## 4. 安装包
 
 ```
-安装包：dist\PDF2MD-Setup-2.1.3.exe     (9.0 MB)
+安装包：dist\PDF2MD-Setup-2.1.4.exe     (9.0 MB)
 exe 目录：dist\PDF2MD                   (31.6 MB)
-便携包：dist\PDF2MD-2.1.3-portable.zip  (12.2 MB)
+便携包：dist\PDF2MD-2.1.4-portable.zip  (12.2 MB)
 ```
 
 静默安装到工作区目录（避开宿主对用户目录的临时覆盖）：
@@ -367,3 +367,57 @@ $ LOCALAPPDATA=…\.tmp\laproxy PDF2MD.exe --install-llama
 
 另外：界面截图在这个会话里抓不到（PowerShell 截屏进程被限制），配色/显隐用控件属性验过
 （见上一节）。
+
+## 11. 2.1.4：NVIDIA 机器上的后端钉死 + 模型也一键装
+
+### 现场问题（用户日志）
+
+```
+llama-server：C:\Users\38149\llama-b12927-bin-win-cuda-12.4-x64\llama-server.exe   ← 找到了
+[WARNING] marker: Surya inference server unavailable (podman run failed: Cannot connect to Podman…)
+                                     falling back to Indra full-page OCR.
+```
+
+原因不在 llama-server：有 NVIDIA 显卡时 surya 默认选 **vllm**（用 podman/docker 起容器），
+没启动 Podman 就失败，marker 再降级成 Indra——用户以为在跑均衡模式，其实没跑。
+2.1.3 之前只设了 `LLAMA_CPP_BINARY`，没设后端。
+
+修复：找到 llama-server 时 `engine_env()` / worker 都 `setdefault(SURYA_INFERENCE_BACKEND,
+"llamacpp")`（用户显式设了就尊重）。用本机那台 CUDA 版 llama-server 实测：
+
+```
+$ SURYA_INFERENCE_BACKEND=llamacpp LLAMA_CPP_BINARY=…\llama-server.exe python -c …
+backend = llamacpp
+binary  = C:\\Users\\38149\\llama-b12927-bin-win-cuda-12.4-x64\\llama-server.exe
+```
+
+### 模型也自动化（不再让 surya 自己联网碰运气）
+
+`--install-llama` / 界面“一键安装”现在装两样：llama-server（24 MB）+ Surya GGUF。
+模型文件名和真实体积取自 Hugging Face 仓库列表：
+
+```
+surya-2.5.gguf          1,180,178,976 B (1.13 GB)
+surya-2.5-mmproj.gguf     207,345,920 B (198 MB)
+```
+
+多源 + 断点续传 + 校验，实测（本机 huggingface.co 超时，hf-mirror 通）：
+
+```
+$ python -c "Range: bytes=0-3 取两个模型的前 4 字节"
+surya-2.5.gguf        status 206 magic b'GGUF'
+surya-2.5-mmproj.gguf status 206 magic b'GGUF'
+```
+
+即：URL 正确、支持 Range（断点续传可用）、文件确实是 GGUF。
+下载逻辑单测覆盖：源探测回落、.part 续传（`Range: bytes=34-` + 206 校验）、
+非 GGUF 拒绝、太慢换源、模型已存在时不联网、`install_balanced_stack` 先装 server 再装模型。
+
+转换时 `engine_env()` 注入 `SURYA_GGUF_LOCAL_MODEL_PATH` / `SURYA_GGUF_LOCAL_MMPROJ_PATH`，
+surya 直接用本地文件，不再连 Hugging Face。
+
+### 没做完的
+
+完整 1.4 GB 下载没在这个会话里跑完（本机外网 6–100 KB/s 反复断流），只验到“URL+Range+GGUF 头”
+和全部失败/续传分支；在你机器上点一次即可。均衡模式的**真实转换**也还没跑，
+要等模型下完（GTX 1650 4 GB 显存跑 1.1 GB 模型应该够，但没实测）。

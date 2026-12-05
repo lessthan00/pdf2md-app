@@ -51,8 +51,10 @@ def release_payload(name: str = ASSET) -> list[dict]:
 
 
 class FakeResponse:
-    def __init__(self, data: bytes) -> None:
+    def __init__(self, data: bytes, status: int = 200, headers: dict | None = None) -> None:
         self._data = data
+        self.status = status
+        self.headers = headers or {}
 
     def read(self, amount: int = -1) -> bytes:
         if amount is None or amount < 0:
@@ -75,6 +77,11 @@ def offline(monkeypatch, tmp_path):
     monkeypatch.setattr(llama_module, "DISK_NEED_BYTES", 0)
     monkeypatch.setattr(llama_module, "llama_dir", lambda: tmp_path / "bin")
     monkeypatch.setattr(llama_module, "probe_llama_server", lambda exe, timeout=60: "1.1.0-dev")
+    # 模型：目录指到临时区，大小门槛调小，磁盘预检跳过
+    monkeypatch.setattr(llama_module, "model_dir", lambda: tmp_path / "models")
+    monkeypatch.setattr(llama_module, "MIN_MODEL_BYTES",
+                        {name: 16 for name in llama_module.MODEL_FILES})
+    monkeypatch.setattr(llama_module, "DISK_MODEL_BYTES", 0)
 
 
 def fake_network(monkeypatch, *, api: list[dict] | None = None,
@@ -253,3 +260,105 @@ def test_installed_version_marker(tmp_path, monkeypatch):
 def test_probe_reports_version_string(tmp_path):
     """真调用一次：没有 llama-server 时返回 None（不抛异常）。"""
     assert probe_llama_server(tmp_path / "nope.exe", timeout=5) is None
+
+
+# ---------------------------------------------------------------- Surya 模型
+
+GGUF = b"GGUF" + b"\0" * 64
+
+
+def model_network(monkeypatch, files=None, fail_bases=(), api_ok=True):
+    files = files or {}
+
+    def fake_open(request, timeout=30):
+        url = request.full_url if hasattr(request, "full_url") else str(request)
+        if any(url.startswith(base) for base in fail_bases):
+            raise urllib.error.URLError("模拟失败")
+        if "/api/models/" in url:
+            if not api_ok:
+                raise urllib.error.URLError("模拟失败")
+            return FakeResponse(b"{}")
+        for name, data in files.items():
+            if name in url:
+                return FakeResponse(data)
+        raise urllib.error.URLError(f"没有这个地址：{url}")
+
+    monkeypatch.setattr(llama_module, "_open", fake_open)
+
+
+def test_model_install_downloads_both_files(tmp_path, monkeypatch):
+    logs: list[str] = []
+    model_network(monkeypatch, {name: GGUF for name in llama_module.MODEL_FILES})
+    paths = llama_module.install_surya_model(tmp_path / "models", logs.append)
+    assert paths is not None
+    assert all(path.is_file() for path in paths)
+    assert any("下载 Surya 模型" in line for line in logs)
+
+
+def test_model_install_reuses_existing_files(tmp_path, monkeypatch):
+    folder = tmp_path / "models"
+    folder.mkdir()
+    for name in llama_module.MODEL_FILES:
+        (folder / name).write_bytes(GGUF)
+
+    def fail(*args, **kwargs):
+        raise AssertionError("模型已存在，不该再联网")
+
+    monkeypatch.setattr(llama_module, "_open", fail)
+    assert llama_module.install_surya_model(folder) is not None
+
+
+def test_model_install_rejects_non_gguf(tmp_path, monkeypatch):
+    logs: list[str] = []
+    model_network(monkeypatch, {name: b"<html>blocked</html>" for name in llama_module.MODEL_FILES})
+    assert llama_module.install_surya_model(tmp_path / "models", logs.append) is None
+    assert any("不行" in line or "校验失败" in line for line in logs)
+
+
+def test_model_install_falls_back_to_mirror(tmp_path, monkeypatch):
+    logs: list[str] = []
+    monkeypatch.setattr(llama_module, "MODEL_BASES",
+                        ("https://huggingface.co", "https://hf-mirror.com"))
+    model_network(monkeypatch, {name: GGUF for name in llama_module.MODEL_FILES},
+                  fail_bases=("https://huggingface.co",))
+    assert llama_module.install_surya_model(tmp_path / "models", logs.append) is not None
+    assert any("连不上" in line for line in logs)
+
+
+def test_model_download_resumes_from_partial(tmp_path, monkeypatch):
+    folder = tmp_path / "models"
+    folder.mkdir()
+    part = folder / "surya-2.5.gguf.part"
+    part.write_bytes(b"GGUF" + b"A" * 30)  # 34 字节
+    rest = b"B" * 20
+    seen: list[str | None] = []
+
+    def fake_open(request, timeout=30):
+        if "/api/models/" in request.full_url:
+            return FakeResponse(b"{}")
+        seen.append(request.headers.get("Range"))
+        return FakeResponse(rest, status=206,
+                            headers={"Content-Length": str(len(rest))})
+
+    monkeypatch.setattr(llama_module, "_open", fake_open)
+    llama_module._download_model_file("https://x", "surya-2.5.gguf", part,
+                                      lambda line: None, lambda *a: None)
+    assert seen == ["bytes=34-"]
+    assert part.read_bytes() == b"GGUF" + b"A" * 30 + rest
+
+
+def test_balanced_stack_needs_llama(tmp_path, monkeypatch):
+    monkeypatch.setattr(llama_module, "install_llama_server", lambda *a, **k: None)
+    exe, models_ok = llama_module.install_balanced_stack(tmp_path, tmp_path / "models")
+    assert exe is None
+    assert models_ok is False
+
+
+def test_balanced_stack_installs_both(tmp_path, monkeypatch):
+    exe = tmp_path / "llama-server.exe"
+    exe.write_bytes(b"MZ")
+    monkeypatch.setattr(llama_module, "install_llama_server", lambda *a, **k: exe)
+    model_network(monkeypatch, {name: GGUF for name in llama_module.MODEL_FILES})
+    got_exe, models_ok = llama_module.install_balanced_stack(tmp_path, tmp_path / "models")
+    assert got_exe == exe
+    assert models_ok is True

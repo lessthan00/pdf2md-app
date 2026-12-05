@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Callable, Iterable
 
 from . import APP_ROOT
-from .settings import data_dir, load_settings
+from .settings import data_dir, load_settings, surya_model_files
 
 EventCallback = Callable[[dict], None]
 LogCallback = Callable[[str], None]
@@ -33,6 +33,9 @@ CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 
 #: surya 用这个环境变量定位 llama-server（见 surya/settings.py 的 LLAMA_CPP_BINARY）。
 LLAMA_ENV_VAR = "LLAMA_CPP_BINARY"
+#: surya 的推理后端。不显式指定时它按“有 NVIDIA 显卡 → vllm（靠 docker/podman 起容器）”，
+#: 没装/没启动容器就直接失败，marker 再降级成 Indra 全页 OCR。找到 llama-server 时钉成 llamacpp。
+BACKEND_ENV_VAR = "SURYA_INFERENCE_BACKEND"
 #: 本程序自己认的两个指向 llama-server 的环境变量（优先级高于 PATH）。
 LLAMA_ENV_HINTS = ("PDF2MD_LLAMA_SERVER", LLAMA_ENV_VAR)
 LLAMA_BINARIES = ("llama-server.exe", "llama-server")
@@ -125,6 +128,14 @@ def engine_env(llama_server: str | Path | None = None) -> dict:
     binary = find_llama_server(llama_server) if llama_server else configured_llama_server()
     if binary:
         env[LLAMA_ENV_VAR] = str(binary)
+        # 关键：NVIDIA 机器上 surya 默认选 vllm（podman/docker），没容器就会失败降级。
+        # 用户显式设了后端就尊重用户，否则钉成 llamacpp。
+        env.setdefault(BACKEND_ENV_VAR, "llamacpp")
+        # 下好模型就直接指给 surya，免得它再走 Hugging Face（国内经常连不上）。
+        models = surya_model_files()
+        if models:
+            env.setdefault("SURYA_GGUF_LOCAL_MODEL_PATH", str(models[0]))
+            env.setdefault("SURYA_GGUF_LOCAL_MMPROJ_PATH", str(models[1]))
     return env
 
 
