@@ -170,6 +170,14 @@ surya-2.5.gguf（1.13 GB）+ surya-2.5-mmproj.gguf（198 MB）
 转换时 `engine_env()` 把 `SURYA_GGUF_LOCAL_MODEL_PATH` /
 `SURYA_GGUF_LOCAL_MMPROJ_PATH` 指过去，surya 直接用本地文件，不再连 Hugging Face。
 
+**Windows 上服务由 worker 自己起**：surya 0.24 的 `inference/backends/spawn.py` 用
+`os.waitpid` / `os.WNOHANG` 判断服务存活——Windows 上 `os.WNOHANG` 不存在，会
+`AttributeError` 然后 marker 降级成 Indra（2.1.4 之前的崩溃就是这样）。所以 worker 在
+Windows 上按同样参数自己起 `llama-server`（`--alias datalab-to/surya-ocr-2.5 --jinja
+--special`，ctx 16384 / parallel 2，可用 `SURYA_INFERENCE_CTX_SIZE` /
+`SURYA_INFERENCE_PARALLEL` 覆盖），等 `/health` 200 后设 `SURYA_INFERENCE_URL`，
+让 surya 走“外部服务”分支（不 spawn）；转换结束 terminate。
+
 装完路径直接写进设置；`find_llama_server` 本来就会找 `data/bin`，所以下次启动
 不用再配。
 

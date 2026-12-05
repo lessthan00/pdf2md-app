@@ -10,7 +10,7 @@ PyInstaller 6.22.3，NSIS 3（`C:\Program Files (x86)\NSIS`），
 $ .venv-build\Scripts\python.exe -m pytest -q
 ........................................................................ [ 54%]
 ...........................................................              [100%]
-143 passed in 7.26s
+146 passed in 5.97s
 ```
 
 覆盖：引擎自举（uv 选择/下载解压/平台 wheel 选择、Python 优先用系统/缺了就装、
@@ -66,9 +66,9 @@ real 0m9.6s
 ## 4. 安装包
 
 ```
-安装包：dist\PDF2MD-Setup-2.1.4.exe     (9.0 MB)
+安装包：dist\PDF2MD-Setup-2.1.5.exe     (9.0 MB)
 exe 目录：dist\PDF2MD                   (31.6 MB)
-便携包：dist\PDF2MD-2.1.4-portable.zip  (12.2 MB)
+便携包：dist\PDF2MD-2.1.5-portable.zip  (12.2 MB)
 ```
 
 静默安装到工作区目录（避开宿主对用户目录的临时覆盖）：
@@ -421,3 +421,57 @@ surya 直接用本地文件，不再连 Hugging Face。
 完整 1.4 GB 下载没在这个会话里跑完（本机外网 6–100 KB/s 反复断流），只验到“URL+Range+GGUF 头”
 和全部失败/续传分支；在你机器上点一次即可。均衡模式的**真实转换**也还没跑，
 要等模型下完（GTX 1650 4 GB 显存跑 1.1 GB 模型应该够，但没实测）。
+
+## 12. 2.1.5：Windows 上自己起 llama-server，均衡模式真的跑通了
+
+### 崩溃原因（用户日志）
+
+```
+llama-server：…\PDF2MD\bin\llama-server.exe（Surya 后端：llamacpp）   ← 都对了
+File "surya/inference/backends/spawn.py", line 241, in _server_is_alive
+    pid, status = os.waitpid(handle.pid, os.WNOHANG)
+AttributeError: module 'os' has no attribute 'WNOHANG'
+```
+
+surya 0.24 的服务管理是 POSIX 写法（`os.waitpid` / `os.WNOHANG` / `os.kill(pid, 0)`），
+Windows 上第一条就炸，marker 随即降级成 Indra。2.1.4 只解决了“选哪个后端”，没绕开这段代码。
+
+### 修法
+
+Windows 上不让 surya spawn：worker 自己起 `llama-server`，等 `/health` 200 后设
+`SURYA_INFERENCE_URL`，surya 走“外部服务”分支，转换结束 terminate。
+参数：`--alias datalab-to/surya-ocr-2.5 --jinja --special`，`-ngl 99`，
+`--ctx-size 16384 --parallel 2`（4 GB 显存机器取向，可用环境变量覆盖）。
+
+### 真机端到端（本机 RTX 机器上，用已下载的模型和 CPU 版 llama-server）
+
+```
+$ PDF2MD_LLAMA_SERVER=…\PDF2MD\bin\llama-server.exe \
+  SURYA_GGUF_LOCAL_MODEL_PATH=…\PDF2MD\models\surya-2.5.gguf \
+  SURYA_GGUF_LOCAL_MMPROJ_PATH=…\PDF2MD\models\surya-2.5-mmproj.gguf \
+  python -m pdf2md --convert .tmp\sample.pdf --out .tmp\bal-out --mode balanced --pages 1
+    PDF 共 1 页
+    llama-server：…\llama-server.exe（Surya 后端：llamacpp）
+    模型：…\surya-2.5.gguf
+    启动 llama-server（端口 9570）…
+    llama-server 健康检查通过
+    llama-server 已启动：http://127.0.0.1:9570/v1
+    模型已就绪，开始解析页面
+    关闭表格 1/20 … 生成 Markdown 20/20
+    完成：sample（38.3s）
+    输出 → .tmp\bal-out\sample
+产物 sample.md：`Hello PDF2MD balanced mode`
+```
+
+也就是说：**均衡模式在 Windows 上真的用 llama-server 跑完了**，没有再降级 Indra。
+单页 38.3 秒是 CPU 版 llama-server（`bin` 里那份）；你本机那份 CUDA 版会被优先复用，
+会快很多。
+
+打包后的 exe 同样跑通（第二次，18.0 秒，模型已在系统缓存里）：
+
+```
+$ PDF2MD.exe --convert .tmp\sample.pdf --mode balanced --pages 1
+   … 完成：sample（18.0s）
+```
+
+相关单测：`_start_local_server` 崩溃上报、健康等待、`_free_port` 可绑定。

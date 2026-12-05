@@ -129,3 +129,55 @@ def test_find_llama_server_honors_env(worker, tmp_path, monkeypatch):
     monkeypatch.setenv("PDF2MD_LLAMA_SERVER", str(exe))
     monkeypatch.delenv("LLAMA_CPP_BINARY", raising=False)
     assert worker._find_llama_server() == str(exe)
+
+
+# ------------------------------------------------------------ Windows 自起服务
+
+
+def test_free_port_is_bindable(worker):
+    port = worker._free_port()
+    assert 1024 < port < 65536
+
+
+def test_start_local_server_reports_crash(worker, monkeypatch, tmp_path):
+    class Dead:
+        returncode = 1
+
+        def poll(self):
+            return 1
+
+    monkeypatch.setattr(worker.subprocess, "Popen", lambda *a, **k: Dead())
+    monkeypatch.setattr(worker.tempfile, "gettempdir", lambda: str(tmp_path))
+    try:
+        worker._start_local_server("llama", "m", "mm")
+    except RuntimeError as exc:
+        assert "退出" in str(exc)
+    else:
+        raise AssertionError("进程起不来应当报错")
+
+
+def test_start_local_server_waits_for_health(worker, monkeypatch, tmp_path):
+    class Alive:
+        returncode = None
+
+        def poll(self):
+            return None
+
+        def terminate(self):
+            pass
+
+    class Health:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    monkeypatch.setattr(worker.subprocess, "Popen", lambda *a, **k: Alive())
+    monkeypatch.setattr(worker.urllib.request, "urlopen", lambda *a, **k: Health())
+    monkeypatch.setattr(worker.tempfile, "gettempdir", lambda: str(tmp_path))
+    proc, url = worker._start_local_server("llama", "m", "mm")
+    assert url.startswith("http://127.0.0.1:")
+    assert url.endswith("/v1")

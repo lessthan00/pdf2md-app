@@ -28,7 +28,7 @@ BUILD_PY = ROOT / ".venv-build" / "Scripts" / "python.exe"
 DIST = ROOT / "dist"
 APP_DIR = DIST / "PDF2MD"
 EXE = APP_DIR / "PDF2MD.exe"
-VERSION = "2.1.4"
+VERSION = "2.1.5"
 
 COMMON_ARGS = [
     "--noconfirm", "--clean", "--windowed",

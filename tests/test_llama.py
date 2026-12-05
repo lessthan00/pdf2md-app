@@ -77,6 +77,8 @@ def offline(monkeypatch, tmp_path):
     monkeypatch.setattr(llama_module, "DISK_NEED_BYTES", 0)
     monkeypatch.setattr(llama_module, "llama_dir", lambda: tmp_path / "bin")
     monkeypatch.setattr(llama_module, "probe_llama_server", lambda exe, timeout=60: "1.1.0-dev")
+    # 机器上真装了 llama-server 时别让它短路下载逻辑
+    monkeypatch.setattr(llama_module, "find_llama_server", lambda configured=None: None)
     # 模型：目录指到临时区，大小门槛调小，磁盘预检跳过
     monkeypatch.setattr(llama_module, "model_dir", lambda: tmp_path / "models")
     monkeypatch.setattr(llama_module, "MIN_MODEL_BYTES",

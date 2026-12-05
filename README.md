@@ -15,8 +15,8 @@ marker-pdf（约 500 MB）。模型等第一次转换时才下载。
 
 | 东西 | 在哪 | 多大 |
 | --- | --- | --- |
-| GUI 安装包 | `dist/PDF2MD-Setup-2.1.4.exe` | **9.0 MB** |
-| 便携包 | `dist/PDF2MD-2.1.4-portable.zip` | 12.2 MB |
+| GUI 安装包 | `dist/PDF2MD-Setup-2.1.5.exe` | **9.0 MB** |
+| 便携包 | `dist/PDF2MD-2.1.5-portable.zip` | 12.2 MB |
 | 安装后占盘 | `%LOCALAPPDATA%\Programs\PDF2MD` | 35 MB |
 | uv（自下载） | `%LOCALAPPDATA%\PDF2MD\bin\uv.exe` | 16 MB |
 | llama-server（均衡/精准，一键装） | `%LOCALAPPDATA%\PDF2MD\bin` | 下载 24 MB / 解压约 60 MB |
@@ -57,7 +57,7 @@ pdf2md-app/
 ├─ packaging/             launcher.py、图标、版本信息、快速上手
 ├─ installer/pdf2md.nsi   NSIS 安装包脚本
 ├─ scripts/               build.py（打包）、make_icon.py（生成图标）
-├─ tests/                 pytest：143 个用例
+├─ tests/                 pytest：146 个用例
 └─ docs/                  ARCHITECTURE.md、VERIFY.md
 ```
 
@@ -116,7 +116,7 @@ uv venv .venv-build --python 3.12
 uv pip install --python .venv-build/Scripts/python.exe pyinstaller pytest
 python scripts/make_icon.py                 # 生成 pdf2md.ico
 python scripts/build.py                     # onedir exe + NSIS 安装包
-python -m pytest -q                         # 143 passed
+python -m pytest -q                         # 146 passed
 ```
 
 默认打 **onedir**：onefile 每次启动都要把十几 MB 解压到 `%TEMP%`，在受限环境里

@@ -21,9 +21,13 @@ import io
 import json
 import os
 import re
+import socket
+import subprocess
 import sys
+import tempfile
 import time
 import traceback
+import urllib.request
 from pathlib import Path
 
 # ---------------------------------------------------------------- 协议输出
@@ -246,6 +250,67 @@ def _ensure_models() -> None:
         log_line(f"模型检查没成功（转换时还会再试一次）：{exc}")
 
 
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def _tail_text(path: Path, lines: int = 30) -> str:
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    return "\n".join(text.splitlines()[-lines:])
+
+
+def _start_local_server(llama: str, model: str, mmproj: str) -> tuple[subprocess.Popen, str]:
+    """在 Windows 上自己起 llama-server（绕开 surya 的 POSIX spawn）。"""
+    port = _free_port()
+    alias = os.environ.get("SURYA_MODEL_CHECKPOINT", "datalab-to/surya-ocr-2.5")
+    cmd = [
+        llama, "-m", model, "--mmproj", mmproj,
+        "-ngl", os.environ.get("LLAMA_CPP_NGL", "99"),
+        "--host", "127.0.0.1", "--port", str(port),
+        "--parallel", os.environ.get("SURYA_INFERENCE_PARALLEL", "2"),
+        "--ctx-size", os.environ.get("SURYA_INFERENCE_CTX_SIZE", "16384"),
+        "--alias", alias, "--jinja", "--special",
+    ]
+    log_path = Path(tempfile.gettempdir()) / f"pdf2md-llama-{os.getpid()}.log"
+    log_fp = open(log_path, "wb")
+    creationflags = 0x08000000 if os.name == "nt" else 0
+    log_line(f"启动 llama-server（端口 {port}），日志：{log_path}")
+    proc = subprocess.Popen(cmd, stdout=log_fp, stderr=subprocess.STDOUT,
+                            creationflags=creationflags)
+    deadline = time.time() + float(os.environ.get("PDF2MD_LLAMA_STARTUP_TIMEOUT", "600"))
+    while time.time() < deadline:
+        if proc.poll() is not None:
+            raise RuntimeError(f"llama-server 退出（码 {proc.returncode}）：\n{_tail_text(log_path)}")
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=2) as resp:
+                if resp.status == 200:
+                    log_line("llama-server 健康检查通过")
+                    return proc, f"http://127.0.0.1:{port}/v1"
+        except Exception:  # noqa: BLE001 - 还在加载
+            pass
+        time.sleep(1.5)
+    proc.terminate()
+    raise RuntimeError(f"llama-server 启动超时，日志：{log_path}")
+
+
+def _stop_local_server(proc: subprocess.Popen | None) -> None:
+    if proc is None or proc.poll() is not None:
+        return
+    try:
+        proc.terminate()
+        proc.wait(timeout=5)
+    except Exception:  # noqa: BLE001
+        try:
+            proc.kill()
+        except Exception:  # noqa: BLE001
+            pass
+
+
 def convert(source: Path, out_dir: Path, args: argparse.Namespace) -> int:
     started = time.time()
     total_pages = _page_count(source)
@@ -263,96 +328,111 @@ def convert(source: Path, out_dir: Path, args: argparse.Namespace) -> int:
     load_indra = mode not in ("vllm", "surya", "accurate")
     no_server = mode in ("no_ocr", "fast", "indra")
     external_server = os.environ.get("SURYA_INFERENCE_URL", "").strip()
+    _server_proc = None
     if mode in ("balanced", "vllm", "surya", "accurate"):
         llama = _find_llama_server()
         if llama:
-            # surya 在 import 时就固化 LLAMA_CPP_BINARY，必须赶在 import marker 之前写。
+            # surya 在 import 时就把这些设置固化下来，必须赶在 import marker 之前写。
             os.environ.setdefault("LLAMA_CPP_BINARY", llama)
-            # NVIDIA 机器上 surya 默认会去起 vllm 容器（podman/docker），没容器就失败降级；
-            # 有 llama-server 就明确用 llamacpp（用户自己设了后端则尊重用户）。
             os.environ.setdefault("SURYA_INFERENCE_BACKEND", "llamacpp")
+            os.environ.setdefault("SURYA_INFERENCE_PARALLEL", "2")
             log_line(f"llama-server：{llama}（Surya 后端：llamacpp）")
             local_model = os.environ.get("SURYA_GGUF_LOCAL_MODEL_PATH", "").strip()
+            local_mmproj = os.environ.get("SURYA_GGUF_LOCAL_MMPROJ_PATH", "").strip()
             if local_model:
                 log_line(f"模型：{local_model}")
+            # Windows 上不能让 surya 自己 spawn：它的 spawn.py 用 os.waitpid/os.WNOHANG，
+            # Windows 没有（AttributeError 后降级）。这里我们自己起服务，让它走外部 URL。
+            if os.name == "nt" and not external_server:
+                if local_model and local_mmproj:
+                    _server_proc, url = _start_local_server(llama, local_model, local_mmproj)
+                    os.environ["SURYA_INFERENCE_URL"] = url
+                    log_line(f"llama-server 已启动：{url}")
+                else:
+                    raise RuntimeError(
+                        "均衡/精准模式需要本地模型：请在“引擎设置”点“一键安装（约 1.4 GB）”，"
+                        "或设置 SURYA_INFERENCE_URL 指向已有的推理服务")
         elif external_server:
             log_line(f"使用外部推理服务：{external_server}")
         else:
             log_line("提示：精准/均衡模式需要 llama-server，当前环境没找到；"
                      "如果转换失败，改用“快速”或“无 OCR”模式。")
-            log_line("  配法：在本程序“引擎设置”里填 llama-server.exe 的路径（会写进 LLAMA_CPP_BINARY），")
-            log_line("  或把它放进 PATH。下载：https://github.com/ggml-org/llama.cpp/releases")
+            log_line("  配法：“引擎设置”里点“一键安装”，或填 llama-server.exe 的路径。")
 
-    _ensure_models()
+    try:
+        _ensure_models()
 
-    emit("status", message="加载 marker 引擎")
-    from marker.config.parser import ConfigParser
-    from marker.models import create_model_dict
-    from marker.output import save_output
+        emit("status", message="加载 marker 引擎")
+        from marker.config.parser import ConfigParser
+        from marker.models import create_model_dict
+        from marker.output import save_output
 
-    kwargs: dict = {
-        "mode": mode,
-        "output_format": "markdown",
-        "output_dir": str(out_dir),
-    }
-    if pages:
-        kwargs["page_range"] = ",".join(str(p) for p in pages)
-    if args.no_images:
-        kwargs["disable_image_extraction"] = True
-    if args.keep_headers:
-        kwargs["keep_headers_footers"] = True
+        kwargs: dict = {
+            "mode": mode,
+            "output_format": "markdown",
+            "output_dir": str(out_dir),
+        }
+        if pages:
+            kwargs["page_range"] = ",".join(str(p) for p in pages)
+        if args.no_images:
+            kwargs["disable_image_extraction"] = True
+        if args.keep_headers:
+            kwargs["keep_headers_footers"] = True
 
-    config_parser = ConfigParser(kwargs)
-    config = config_parser.generate_config_dict()
+        config_parser = ConfigParser(kwargs)
+        config = config_parser.generate_config_dict()
 
-    artifacts = create_model_dict(load_indra=load_indra, no_server=no_server)
-    emit("status", message="模型已就绪，开始解析页面")
+        artifacts = create_model_dict(load_indra=load_indra, no_server=no_server)
+        emit("status", message="模型已就绪，开始解析页面")
 
-    converter_cls = config_parser.get_converter_cls()
-    converter = converter_cls(
-        config=config,
-        artifact_dict=artifacts,
-        processor_list=config_parser.get_processors(),
-        renderer=config_parser.get_renderer(),
-        llm_service=config_parser.get_llm_service(),
-    )
+        converter_cls = config_parser.get_converter_cls()
+        converter = converter_cls(
+            config=config,
+            artifact_dict=artifacts,
+            processor_list=config_parser.get_processors(),
+            renderer=config_parser.get_renderer(),
+            llm_service=config_parser.get_llm_service(),
+        )
 
-    steps = list(getattr(converter, "processor_list", []) or [])
-    # LLM 系列处理器在没开 use_llm 时是空转，不给它们占进度条
-    tickable = [processor for processor in steps if not type(processor).__name__.startswith("LLM")]
-    total_steps = len(tickable) + 1
-    if steps:
-        wrapped, index = [], 0
-        for processor in steps:
-            if type(processor).__name__.startswith("LLM"):
-                wrapped.append(processor)
-            else:
-                wrapped.append(_Step(processor, index, total_steps))
-                index += 1
-        converter.processor_list = wrapped
+        steps = list(getattr(converter, "processor_list", []) or [])
+        # LLM 系列处理器在没开 use_llm 时是空转，不给它们占进度条
+        tickable = [processor for processor in steps if not type(processor).__name__.startswith("LLM")]
+        total_steps = len(tickable) + 1
+        if steps:
+            wrapped, index = [], 0
+            for processor in steps:
+                if type(processor).__name__.startswith("LLM"):
+                    wrapped.append(processor)
+                else:
+                    wrapped.append(_Step(processor, index, total_steps))
+                    index += 1
+            converter.processor_list = wrapped
 
-    out_dir.mkdir(parents=True, exist_ok=True)
-    rendered = converter(str(source))
-    emit("progress", desc="生成 Markdown", n=total_steps, total=total_steps)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        rendered = converter(str(source))
+        emit("progress", desc="生成 Markdown", n=total_steps, total=total_steps)
 
-    stem = source.stem
-    save_output(rendered, str(out_dir), stem)
+        stem = source.stem
+        save_output(rendered, str(out_dir), stem)
 
-    outputs = [out_dir / f"{stem}.{ext}" for ext in ("md", "html", "json")]
-    outputs = [str(p) for p in outputs if p.exists()]
-    if not outputs:
-        outputs = [str(p) for p in sorted(out_dir.glob("*.md"))]
+        outputs = [out_dir / f"{stem}.{ext}" for ext in ("md", "html", "json")]
+        outputs = [str(p) for p in outputs if p.exists()]
+        if not outputs:
+            outputs = [str(p) for p in sorted(out_dir.glob("*.md"))]
 
-    elapsed = round(time.time() - started, 1)
-    log_line(f"完成：{stem}（{elapsed}s）")
-    emit(
-        "done",
-        outputs=outputs,
-        page_count=int(getattr(converter, "page_count", 0) or total_pages or 0),
-        elapsed=elapsed,
-    )
-    return 0
+        elapsed = round(time.time() - started, 1)
+        log_line(f"完成：{stem}（{elapsed}s）")
+        emit(
+            "done",
+            outputs=outputs,
+            page_count=int(getattr(converter, "page_count", 0) or total_pages or 0),
+            elapsed=elapsed,
+        )
+        return 0
 
+
+    finally:
+        _stop_local_server(_server_proc)
 
 def _find_llama_server() -> str | None:
     """定位 llama-server：环境变量 → PATH → 本机常见位置。
